@@ -334,14 +334,15 @@ int Run(GraphicContext& graphics) {
 
 			const auto old_time = fs::file_time_type::clock::now() - std::chrono::hours(1);
 			fs::last_write_time(path, old_time);
+			const auto stored_time = fs::last_write_time(path);
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
 			      "a full creation with a valid binary failed");
 			Destroy(graphics, pipeline);
-			Check(fs::last_write_time(path) == old_time, "a full creation compiled although a valid binary exists");
+			Check(fs::last_write_time(path) == stored_time, "a full creation compiled although a valid binary exists");
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::KnownMiss) == vk::Result::eSuccess,
 			      "a creation for a known miss failed");
 			Destroy(graphics, pipeline);
-			Check(fs::last_write_time(path) != old_time, "a creation for a known miss read the binary instead of compiling");
+			Check(fs::last_write_time(path) != stored_time, "a creation for a known miss read the binary instead of compiling");
 
 			const auto valid = ReadFile(path);
 			Require(valid.size() == file_size, "the binary file changed size when written again");

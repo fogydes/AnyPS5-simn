@@ -498,6 +498,20 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	BinaryLookup          lookup {.reason = "skipped"};
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss) {
 		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup);
+		if (PipelineCompileAuditEnabled()) {
+			std::string key;
+			for (uint32_t i = 0; i < header.pipeline.size; i++) {
+				key += fmt::format("{:02x}", header.pipeline.bytes[i]);
+			}
+			const auto result = restored ? vk::to_string(*restored) : "none";
+			std::fprintf(stderr,
+			             "[kyty-pipeline-binary-lookup] kind=%s %s file=%s key_size=%u key=%s opened=%d "
+			             "restored=%d reason=%s result=%s\n",
+			             kind, DriverCreationName().c_str(), name.c_str(), header.pipeline.size, key.c_str(),
+			             std::string_view(lookup.reason) != "absent" ? 1 : 0,
+			             restored && *restored == vk::Result::eSuccess ? 1 : 0,
+			             BinaryLookupText(lookup).c_str(), result.c_str());
+		}
 		if (restored) {
 			mode = "binary";
 			return restored;
