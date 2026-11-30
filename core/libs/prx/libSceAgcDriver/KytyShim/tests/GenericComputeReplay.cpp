@@ -434,6 +434,19 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
                 control.log.find("\"unfinished\":0") != std::string::npos,
             "omitting the second variant did not expose its first-use pipeline miss", control);
 
+    const auto recooked = preparedReplay(tool, root, "one", "recooked", only_b, true);
+    const auto recooked_release = recooked.log.find("[kyty-startup] manifest_release");
+    const auto recooked_dispatch = recooked.log.find("[kyty-startup] first_dispatch");
+    require(recooked.completed && recooked.dump == control.dump && recooked.frame == control.frame &&
+                manifestCompute(recooked.log) == 2 && readyPipelineIds(recooked.log).size() == 1 &&
+                recooked_dispatch != std::string::npos && recooked_release < recooked_dispatch &&
+                recooked.log.find(BuildLine, recooked_release) == std::string::npos &&
+                recooked.log.find("compute-sync") == std::string::npos &&
+                recooked.log.find("compute-wait") == std::string::npos &&
+                recooked.log.find("\"dispatches\":1.0") != std::string::npos &&
+                recooked.log.find("\"unfinished\":0") != std::string::npos,
+            "the observed variant was not recooked before its next first use", recooked);
+
     const auto refused_seed = preparedReplay(tool, root, "refused", "seed", only_a, false);
     require(refused_seed.completed && count(refused_seed.log, UnservedLine) == 0,
             "the seed of the refused variant did not complete", refused_seed);
@@ -492,7 +505,8 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
     } else {
         std::cout << "prepared replay files: " << root << '\n';
     }
-    std::cout << "kyty_shim_prepared_variant_first_use: ok (2 prepared native hits, 0 waits; omitted variant: 1 compute-sync miss)\n";
+    std::cout << "kyty_shim_prepared_variant_first_use: ok (2 prepared native hits, 0 waits; omitted variant: 1 compute-sync miss; "
+                 "recook: ready before first use, identical output, 0 waits)\n";
     return 0;
 }
 
