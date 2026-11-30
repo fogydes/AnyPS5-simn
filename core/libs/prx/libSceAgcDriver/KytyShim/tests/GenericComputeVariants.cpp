@@ -906,6 +906,20 @@ void Generic(bool on) {
 	      "a Float candidate never runs on Uint candidates");
 
 	IR::ResourceSpecialization                         widened;
+	if (!on) {
+		uint32_t readiness = 0;
+		const std::array modules {IR::ComputeModuleState {.specialization = &mixed.specialization}};
+		const IR::ComputeModuleProbe probe {
+		    .built = [&](size_t) { ++readiness; return true; },
+		    .pipeline_ready = [&](size_t) { ++readiness; return true; }};
+		auto snapshot = mixed.snapshot;
+		const auto choice = IR::ServeComputeDispatch(plan, modules, SIZE_MAX, SIZE_MAX, false, snapshot,
+		                                             mixed.specialization, IR::SrtRuntime {}, 0u, &probe);
+		Check(choice.index == SIZE_MAX && choice.align.step == IR::ServeRefusal::Step::Disabled &&
+		          choice.rebind.step == IR::ServeRefusal::Step::Disabled,
+		      "disabled compute variants reject a ready compatible module");
+		Check(readiness == 0u, "disabled compute variants never probe module readiness");
+	}
 	const std::array<const IR::ResourceSpecialization*, 1> known {&floats.specialization};
 	const bool widens = IR::WidenSpecialization(plan, mixed.snapshot, mixed.specialization, known, widened);
 	Check(widens == on, "a new shape widens over the known one");
