@@ -326,7 +326,11 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
                                     std::vector<HoleRun>& holes) {
 	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::HostImportQueries);
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::HostImportRequestedBytes, bytes);
 	if (!LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs)) {
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::HostImportFallbacks);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::HostImportFallbackBytes, bytes);
 		ImportRun(host, guest, bytes, made);
 		return;
 	}
