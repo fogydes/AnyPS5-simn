@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/pipelineInputAudit.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -990,7 +991,57 @@ void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::R
 
 }
 
+static void CheckPipelineInputFingerprints() {
+	using namespace PipelineInputAudit;
+	VkDescriptorSetLayoutBinding binding {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+	VkDescriptorSetLayoutCreateInfo set {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+	set.bindingCount = 1;
+	set.pBindings = &binding;
+	const auto original = DescriptorLayout(set);
+	const auto copy = binding;
+	set.pBindings = &copy;
+	Check(original && original == DescriptorLayout(set), "layout audit ignores host addresses");
+	set.pBindings = &binding;
+	binding.descriptorCount = 2;
+	Check(original != DescriptorLayout(set), "layout audit detects descriptor count changes");
+	binding = copy;
+	VkDescriptorBindingFlags flag = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+	VkDescriptorSetLayoutBindingFlagsCreateInfo flags {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+	flags.bindingCount = 1;
+	flags.pBindingFlags = &flag;
+	set.pNext = &flags;
+	Check(original != DescriptorLayout(set), "layout audit includes binding flags");
+	VkBaseInStructure unknown {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+	set.pNext = &unknown;
+	Check(!DescriptorLayout(set), "unknown layout extensions are not equal to known inputs");
+	VkPushConstantRange range {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+	VkDescriptorSetLayout fake_set = VK_NULL_HANDLE;
+	VkPipelineLayoutCreateInfo layout {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	layout.setLayoutCount = 1;
+	layout.pSetLayouts = &fake_set;
+	layout.pushConstantRangeCount = 1;
+	layout.pPushConstantRanges = &range;
+	const auto lookup = [&](VkDescriptorSetLayout) { return original; };
+	const auto layout_hash = Layout(layout, lookup);
+	range.size = 32;
+	Check(layout_hash && layout_hash != Layout(layout, lookup), "layout audit includes push constant ranges");
+	Check(!Layout(layout, [](VkDescriptorSetLayout) { return std::optional<uint64_t> {}; }),
+	      "an untracked descriptor layout stays unknown");
+	uint32_t data = 64;
+	VkSpecializationMapEntry entry {0, 0, sizeof(data)};
+	VkSpecializationInfo spec {1, &entry, sizeof(data), &data};
+	const auto spec_hash = Specialization(&spec);
+	data = 32;
+	Check(spec_hash && spec_hash != Specialization(&spec), "specialization audit includes values");
+	data = 64;
+	entry.constantID = 1;
+	Check(spec_hash != Specialization(&spec), "specialization audit includes constant IDs");
+	entry.offset = sizeof(data);
+	Check(!Specialization(&spec), "invalid specialization ranges are rejected");
+}
+
 int main() {
+	CheckPipelineInputFingerprints();
 	const char* setting = std::getenv("KYTY_GENERIC_COMPUTE_VARIANT");
 	const bool  on      = setting == nullptr || std::strcmp(setting, "0") != 0;
 	IR::SetComputeIndirectFloors(256, 8);

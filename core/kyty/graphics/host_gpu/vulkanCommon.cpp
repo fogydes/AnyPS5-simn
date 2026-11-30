@@ -2,8 +2,13 @@
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/gpu_defs.h"
+#include "graphics/host_gpu/pipelineInputAudit.h"
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 
@@ -12,6 +17,18 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 namespace Libs::Graphics {
 
 namespace MemoryTelemetry {
+
+namespace {
+bool PipelineAuditEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PIPELINE_COMPILE_AUDIT");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+vk::Result CreateAuditedCompute(vk::Device device, vk::PipelineCache cache,
+                                const vk::ComputePipelineCreateInfo& info, vk::Pipeline& handle);
+}
 
 vk::Result Create(vk::Device device, const vk::DescriptorPoolCreateInfo& info, vk::DescriptorPool& handle) {
 	const auto result = device.createDescriptorPool(&info, nullptr, &handle);
@@ -38,7 +55,8 @@ vk::Result Create(vk::Device device, vk::PipelineCache cache, const vk::Graphics
 }
 
 vk::Result Create(vk::Device device, vk::PipelineCache cache, const vk::ComputePipelineCreateInfo& info, vk::Pipeline& handle) {
-	const auto result = device.createComputePipelines(cache, 1, &info, nullptr, &handle);
+	const auto result = PipelineAuditEnabled() ? CreateAuditedCompute(device, cache, info, handle)
+	                                           : device.createComputePipelines(cache, 1, &info, nullptr, &handle);
 	if (result == vk::Result::eSuccess) live_objects<vk::Pipeline>.fetch_add(1, std::memory_order_relaxed);
 	return result;
 }
@@ -51,6 +69,13 @@ struct ShaderModuleCounter {
 	std::mutex                                   mutex;
 	std::unordered_map<VkShaderModule, uint64_t> bytes;
 	ShaderModuleTotals                           totals;
+	PFN_vkCreateDescriptorSetLayout              create_set = nullptr;
+	PFN_vkDestroyDescriptorSetLayout             destroy_set = nullptr;
+	PFN_vkCreatePipelineLayout                   create_layout = nullptr;
+	PFN_vkDestroyPipelineLayout                  destroy_layout = nullptr;
+	std::map<std::pair<VkDevice, VkShaderModule>, std::pair<uint64_t, size_t>> spirv;
+	std::map<std::pair<VkDevice, VkDescriptorSetLayout>, std::optional<uint64_t>> sets;
+	std::map<std::pair<VkDevice, VkPipelineLayout>, std::optional<uint64_t>> layouts;
 };
 
 ShaderModuleCounter& ModuleCounter() {
@@ -64,6 +89,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CountedCreateShaderModule(VkDevice device, const 
 	const auto result  = counter.create(device, info, allocator, module);
 	if (result == VK_SUCCESS && module != nullptr && *module != VK_NULL_HANDLE) {
 		std::scoped_lock lock(counter.mutex);
+		if (PipelineAuditEnabled()) {
+			counter.spirv[{device, *module}] = {XXH3_64bits(info->pCode, info->codeSize), info->codeSize / sizeof(uint32_t)};
+		}
 		if (counter.bytes.try_emplace(*module, info->codeSize).second) {
 			counter.totals.count++;
 			counter.totals.bytes += info->codeSize;
@@ -77,6 +105,7 @@ VKAPI_ATTR void VKAPI_CALL CountedDestroyShaderModule(VkDevice device, VkShaderM
 	auto& counter = ModuleCounter();
 	if (module != VK_NULL_HANDLE) {
 		std::scoped_lock lock(counter.mutex);
+		if (PipelineAuditEnabled()) counter.spirv.erase({device, module});
 		if (const auto found = counter.bytes.find(module); found != counter.bytes.end()) {
 			counter.totals.count--;
 			counter.totals.bytes -= found->second;
@@ -84,6 +113,117 @@ VKAPI_ATTR void VKAPI_CALL CountedDestroyShaderModule(VkDevice device, VkShaderM
 		}
 	}
 	counter.destroy(device, module, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL AuditedCreateSet(VkDevice device, const VkDescriptorSetLayoutCreateInfo* info,
+                                                const VkAllocationCallbacks* allocator, VkDescriptorSetLayout* layout) {
+	auto& counter = ModuleCounter();
+	const auto result = counter.create_set(device, info, allocator, layout);
+	if (result == VK_SUCCESS) {
+		std::scoped_lock lock(counter.mutex);
+		counter.sets[{device, *layout}] = PipelineInputAudit::DescriptorLayout(*info);
+	}
+	return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL AuditedDestroySet(VkDevice device, VkDescriptorSetLayout layout,
+                                             const VkAllocationCallbacks* allocator) {
+	auto& counter = ModuleCounter();
+	{
+		std::scoped_lock lock(counter.mutex);
+		counter.sets.erase({device, layout});
+	}
+	counter.destroy_set(device, layout, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL AuditedCreateLayout(VkDevice device, const VkPipelineLayoutCreateInfo* info,
+                                                   const VkAllocationCallbacks* allocator, VkPipelineLayout* layout) {
+	auto& counter = ModuleCounter();
+	const auto result = counter.create_layout(device, info, allocator, layout);
+	if (result == VK_SUCCESS) {
+		std::scoped_lock lock(counter.mutex);
+		counter.layouts[{device, *layout}] = PipelineInputAudit::Layout(*info, [&](VkDescriptorSetLayout set) {
+			const auto found = counter.sets.find({device, set});
+			return found == counter.sets.end() ? std::optional<uint64_t> {} : found->second;
+		});
+	}
+	return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL AuditedDestroyLayout(VkDevice device, VkPipelineLayout layout,
+                                                const VkAllocationCallbacks* allocator) {
+	auto& counter = ModuleCounter();
+	{
+		std::scoped_lock lock(counter.mutex);
+		counter.layouts.erase({device, layout});
+	}
+	counter.destroy_layout(device, layout, allocator);
+}
+
+vk::Result CreateAuditedCompute(vk::Device device, vk::PipelineCache cache,
+                                const vk::ComputePipelineCreateInfo& info, vk::Pipeline& handle) {
+	std::optional<uint64_t> spirv, layout;
+	size_t spirv_words = 0;
+	{
+		auto& counter = ModuleCounter();
+		std::scoped_lock lock(counter.mutex);
+		if (const auto found = counter.spirv.find({device, info.stage.module}); found != counter.spirv.end()) {
+			spirv = found->second.first;
+			spirv_words = found->second.second;
+		}
+		if (const auto found = counter.layouts.find({device, info.layout}); found != counter.layouts.end()) layout = found->second;
+	}
+	const auto specialization = PipelineInputAudit::Specialization(
+	    reinterpret_cast<const VkSpecializationInfo*>(info.stage.pSpecializationInfo));
+	vk::PipelineCreationFeedback local_feedback {};
+	vk::PipelineCreationFeedbackCreateInfo feedback_info {};
+	feedback_info.pNext = info.pNext;
+	feedback_info.pPipelineCreationFeedback = &local_feedback;
+	const VkPipelineCreationFeedback* feedback = reinterpret_cast<const VkPipelineCreationFeedback*>(&local_feedback);
+	uint64_t flags = static_cast<VkPipelineCreateFlags>(info.flags);
+	bool has_feedback = false;
+	bool pipeline_chain_known = true;
+	uint32_t binary_count = 0;
+	for (auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next != nullptr; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+			flags = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(next)->flags;
+		} else if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+			feedback = reinterpret_cast<const VkPipelineCreationFeedbackCreateInfo*>(next)->pPipelineCreationFeedback;
+			has_feedback = true;
+		} else if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR) {
+			binary_count = reinterpret_cast<const VkPipelineBinaryInfoKHR*>(next)->binaryCount;
+		} else {
+			pipeline_chain_known = false;
+		}
+	}
+	uint32_t subgroup_size = 0;
+	bool stage_chain_known = true;
+	for (auto* next = static_cast<const VkBaseInStructure*>(info.stage.pNext); next != nullptr; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO) {
+			subgroup_size = reinterpret_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(next)->requiredSubgroupSize;
+		} else {
+			stage_chain_known = false;
+		}
+	}
+	auto audited = info;
+	if (!has_feedback) audited.pNext = &feedback_info;
+	const auto result = device.createComputePipelines(cache, 1, &audited, nullptr, &handle);
+	const bool feedback_valid = result == vk::Result::eSuccess && feedback != nullptr &&
+	                            (feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0;
+	std::fprintf(stderr,
+	             "[kyty-pipeline-input] compute spirv=%016llx spirv_known=%d spirv_words=%zu layout=%016llx layout_known=%d "
+	             "specialization=%016llx specialization_known=%d entry=%s stage_flags=%u subgroup_size=%u stage_chain_known=%d "
+	             "flags=%016llx binary_count=%u pipeline_chain_known=%d app_cache=%d "
+	             "feedback_valid=%d app_cache_hit=%d feedback_ns=%llu result=%d\n",
+	             static_cast<unsigned long long>(spirv.value_or(0)), spirv.has_value(), spirv_words,
+	             static_cast<unsigned long long>(layout.value_or(0)), layout.has_value(),
+	             static_cast<unsigned long long>(specialization.value_or(0)), specialization.has_value(),
+	             info.stage.pName ? info.stage.pName : "", static_cast<VkPipelineShaderStageCreateFlags>(info.stage.flags),
+	             subgroup_size, stage_chain_known, static_cast<unsigned long long>(flags), binary_count, pipeline_chain_known,
+	             cache != nullptr, feedback_valid,
+	             feedback_valid && (feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0,
+	             static_cast<unsigned long long>(feedback_valid ? feedback->duration : 0), static_cast<int>(result));
+	return result;
 }
 
 }
@@ -100,6 +240,15 @@ void CountShaderModules() {
 	if (dispatcher.vkDestroyShaderModule != &CountedDestroyShaderModule) {
 		counter.destroy                  = dispatcher.vkDestroyShaderModule;
 		dispatcher.vkDestroyShaderModule = &CountedDestroyShaderModule;
+	}
+	if (PipelineAuditEnabled()) {
+		const auto install = [](auto& entry, auto& forward, auto audited) {
+			if (entry != nullptr && entry != audited) { forward = entry; entry = audited; }
+		};
+		install(dispatcher.vkCreateDescriptorSetLayout, counter.create_set, &AuditedCreateSet);
+		install(dispatcher.vkDestroyDescriptorSetLayout, counter.destroy_set, &AuditedDestroySet);
+		install(dispatcher.vkCreatePipelineLayout, counter.create_layout, &AuditedCreateLayout);
+		install(dispatcher.vkDestroyPipelineLayout, counter.destroy_layout, &AuditedDestroyLayout);
 	}
 }
 
