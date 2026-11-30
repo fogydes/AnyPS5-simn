@@ -219,6 +219,51 @@ bool SameTexture(const IR::DescriptorValue& value, const Texture& texture) {
 	return std::equal(texture.begin(), texture.end(), value.dwords.begin());
 }
 
+void ReadyModuleGuards(const IR::ResourcePlan& plan, const IR::ResourceSpecialization& widened,
+                       const Texture& a, const Texture& c) {
+	std::array<uint32_t, 16> user_data {};
+	const auto live = Materialize(plan, {a, c}, 0, 3, &user_data);
+	Check(live.ok, "the guarded dispatch materializes");
+	if (!live.ok) return;
+	const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
+	constexpr uint32_t cursor = 4u;
+	const auto start = IR::PushData::StartFor(cursor, 0u);
+	std::array<IR::ComputeModuleState, 1> modules {{{.specialization = &widened, .push_start = start}}};
+	int ready_queries = 0;
+	const IR::ComputeModuleProbe probe {.built = [&](size_t index) { return modules[index].built; },
+	                                    .pipeline_ready = [&](size_t index) {
+		                                    ++ready_queries;
+		                                    return modules[index].pipeline_ready;
+	                                    }};
+	const auto serve = [&](bool calls = false) {
+		auto resources = live.snapshot;
+		ready_queries = 0;
+		const auto choice = IR::ServeComputeDispatch(plan, modules, SIZE_MAX, SIZE_MAX, calls, resources,
+		                                             live.specialization, runtime, cursor, &probe);
+		if (choice.index != SIZE_MAX) {
+			const auto child = ChildFor(widened, resources, 1u);
+			Check(child != 0u && child < resources.images.size() && SameTexture(resources.images[child], c),
+			      "ready reuse binds the Uint descriptor to the widened module's slot");
+		}
+		return choice.index;
+	};
+	Check(serve() == 0u && ready_queries == 1, "an absent exact variant reuses the ready compatible module");
+	modules[0].built = false;
+	Check(serve() == SIZE_MAX && ready_queries == 0, "an unbuilt module is rejected before pipeline lookup");
+	modules[0].built = true;
+	modules[0].push_start = start + 1u;
+	Check(serve() == SIZE_MAX && ready_queries == 0, "a wrong push layout is rejected before pipeline lookup");
+	modules[0].push_start = start;
+	modules[0].shared = true;
+	Check(serve() == SIZE_MAX && ready_queries == 0, "a shared module is excluded from compatible reuse");
+	modules[0].shared = false;
+	modules[0].pipeline_ready = false;
+	Check(serve() == SIZE_MAX && ready_queries == 1, "an unfinished pipeline is queried only once per dispatch");
+	modules[0].pipeline_ready = true;
+	Check(serve(true) == SIZE_MAX && ready_queries == 0, "a shader with calls cannot use compatible reuse");
+	Check(serve() == 0u && ready_queries == 1, "rejected dispatches do not poison a later ready reuse");
+}
+
 struct TestImageHeap final: IR::ImageHeapSource {
 	std::array<IR::DescriptorValue, 1> kinds;
 	std::vector<uint32_t> rebound_mapping;
@@ -894,6 +939,7 @@ void Generic(bool on) {
 	Check(IR::AlignResources(plan, plain.snapshot, plain.specialization, widened, nullptr),
 	      "the widened module serves the plain shape");
 	LazyReadiness(plan, floats.specialization, widened, a, c, on);
+	ReadyModuleGuards(plan, widened, a, c);
 	FallbackFirstOnlyBeyondArms(plan, floats.specialization, on);
 	FallbackRoom(plan);
 	FallbackRoomHysteresis(plan);
