@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "prx/libc/include/WindowsMappings.hpp"
+#include <psapi.h>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1281,6 +1282,38 @@ void CheckKnownZeroShared() {
     Require(KnownZeroPages(region.first, Bytes).empty(), "shared memory is known zero");
 }
 
+void CheckKnownZeroNonresident() {
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+    Require(memory != nullptr, "nonresident known zero reservation failed");
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    static_cast<volatile unsigned char*>(memory)[Small] = 37;
+    static_cast<volatile unsigned char*>(memory)[5 * Small] = 0;
+    std::array<void*, 32> written{};
+    std::size_t count = written.size();
+    Require(mappings.Collect(reinterpret_cast<std::uintptr_t>(memory), Bytes, written.data(), &count, true), "nonresident known zero collect failed");
+    Region shared;
+    static_cast<volatile unsigned char*>(shared.alias)[3 * Small] = 91;
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, 4> pages{};
+    pages[0].VirtualAddress = memory + Small;
+    pages[1].VirtualAddress = memory + 5 * Small;
+    pages[2].VirtualAddress = shared.first + 3 * Small;
+    pages[3].VirtualAddress = shared.alias + 3 * Small;
+    Require(K32EmptyWorkingSet(GetCurrentProcess()) != 0, "cannot trim known zero test working set");
+    const auto requireNonresident = [&] {
+        Require(K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), sizeof(pages)) != 0, "nonresident known zero working set query failed");
+        for (const auto& page : pages) Require(!page.VirtualAttributes.Valid, "written test page was not evicted from the working set");
+    };
+    requireNonresident();
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(Bytes / Small, {1, 5}), "eviction lost private write history, including a zero store");
+    Require(KnownZeroPages(shared.first, Bytes).empty() && KnownZeroPages(shared.alias, Bytes).empty(), "nonresident shared aliases were treated as known zero");
+    requireNonresident();
+    Require(static_cast<volatile unsigned char*>(memory)[Small] == 37, "eviction lost private written data");
+    Require(static_cast<volatile unsigned char*>(shared.first)[3 * Small] == 91, "eviction lost data written through an alias");
+    mappings.Reset(memory, Bytes);
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
 void CheckKnownZeroMarks() {
     constexpr std::size_t Large = 0x40000;
     auto& mappings = Mappings::Get();
@@ -1318,6 +1351,7 @@ int main(int argc, char** argv) {
             Require(_putenv_s("APS5_NO_UNLOCKED_COLLECT", "1") == 0, "cannot set APS5_NO_UNLOCKED_COLLECT");
             CheckPrivate();
             CheckKnownZeroPrivate();
+            CheckKnownZeroNonresident();
             CheckCollectsAloft(false);
             std::cout << "Windows collect tests without unlocked write-watch calls passed\n";
             RemoveVectoredExceptionHandler(handler);
@@ -1326,6 +1360,7 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--no-known-zero-filter") {
             Require(_putenv_s("APS5_NO_KNOWN_ZERO_FILTER", "1") == 0, "cannot set APS5_NO_KNOWN_ZERO_FILTER");
             CheckKnownZeroPrivate();
+            CheckKnownZeroNonresident();
             CheckKnownZeroFilter(false);
             CheckKnownZeroFilterRaces(false);
             std::cout << "Windows known zero tests without the filter passed\n";
@@ -1366,6 +1401,7 @@ int main(int argc, char** argv) {
         CheckKnownZeroPrivate();
         CheckKnownZeroResident();
         CheckKnownZeroShared();
+        CheckKnownZeroNonresident();
         CheckKnownZeroFirstReads();
         CheckLockCounts();
         CheckKnownZeroFilter(true);
