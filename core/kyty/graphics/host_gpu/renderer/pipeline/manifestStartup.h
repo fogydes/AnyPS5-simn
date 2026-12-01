@@ -84,14 +84,19 @@ struct ManifestStartupWait {
 	Clock::time_point last_progress;
 };
 
+inline bool ShaderWarmupBudgetFits(uint64_t physical, uint64_t commit, uint64_t gpu, uint64_t extra = 0) {
+	constexpr uint64_t MiB = 1ull << 20;
+	constexpr uint64_t slack = 256 * MiB;
+	return physical > 2048 * MiB + slack && extra <= physical - 2048 * MiB - slack &&
+	       commit > 3072 * MiB + slack && extra <= commit - 3072 * MiB - slack &&
+	       gpu > 1024 * MiB + slack && extra <= gpu - 1024 * MiB - slack;
+}
+
 inline constexpr uint64_t LowHostRam = uint64_t {18} << 30;
 
-inline std::pair<uint64_t, uint64_t> ManifestPauseThresholds(uint64_t total) {
-	constexpr uint64_t GiB = uint64_t {1} << 30;
-	if (total != 0 && total <= LowHostRam) {
-		return {total / 4, total / 3};
-	}
-	return {std::min(12 * GiB, total / 2), std::min(14 * GiB, total / 12 * 7)};
+inline std::pair<uint64_t, uint64_t> ManifestPauseThresholds() {
+	constexpr uint64_t MiB = uint64_t {1} << 20;
+	return {2304 * MiB, 2816 * MiB};
 }
 
 struct ManifestMemoryPause {
@@ -100,20 +105,20 @@ struct ManifestMemoryPause {
 	std::optional<Clock::time_point> since;
 	std::thread::id worker;
 
-	void Sample(Clock::time_point now, uint64_t total, uint64_t available) {
-		const auto [low, high] = ManifestPauseThresholds(total);
+	void Sample(Clock::time_point now, uint64_t available) {
+		const auto [low, high] = ManifestPauseThresholds();
 		if (!since && available < low) {
 			since = now;
 		} else if (since && available > high) {
 			since.reset();
-			worker = {};
 		}
 	}
 
 	bool Admit(Clock::time_point now, std::thread::id id) {
-		if (!since) return true;
-		if (now - *since >= std::chrono::seconds(30) && worker == std::thread::id {}) worker = id;
-		return worker == id;
+		(void) now;
+		if (since || (worker != std::thread::id {} && worker != id)) return false;
+		worker = id;
+		return true;
 	}
 
 	void Finished(std::thread::id id) {

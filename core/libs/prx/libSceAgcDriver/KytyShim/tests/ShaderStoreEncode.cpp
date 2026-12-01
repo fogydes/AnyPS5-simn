@@ -2,11 +2,13 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -301,6 +303,60 @@ void StoredComputeModuleSelection() {
             "replay accepted a truncated frame after the selected module");
 }
 
+struct MemoryStore {
+    std::string bytes;
+    uint64_t position = 0;
+
+    [[nodiscard]] uint64_t Size() const { return bytes.size(); }
+
+    bool Seek(uint64_t offset) {
+        position = offset;
+        return offset <= bytes.size();
+    }
+
+    void Read(void* data, uint32_t size, uint32_t* read) {
+        const auto count = static_cast<uint32_t>(std::min<uint64_t>(size, bytes.size() - position));
+        std::memcpy(data, bytes.data() + position, count);
+        position += count;
+        *read = count;
+    }
+};
+
+std::string StoreFrame(const std::string& record) {
+    std::string compressed(ZSTD_compressBound(record.size()), '\0');
+    const auto size = ZSTD_compress(compressed.data(), compressed.size(), record.data(), record.size(), 3);
+    Require(!ZSTD_isError(size), "a store record did not compress");
+    compressed.resize(size);
+    const ShaderStoreFormat::Frame frame {.compressed_size = static_cast<uint32_t>(size),
+                                          .raw_size        = static_cast<uint32_t>(record.size()),
+                                          .checksum        = XXH3_64bits(compressed.data(), size)};
+    return std::string(reinterpret_cast<const char*>(&frame), sizeof(frame)) + compressed;
+}
+
+void BudgetStopKeepsOnlyIntactFrames() {
+    const std::string header(24, 'h');
+    const auto first = StoreFrame(std::string(300, 'a'));
+    const auto second = StoreFrame(std::string(500, 'b'));
+    const auto torn = StoreFrame(std::string(700, 'c'));
+    const auto intact = header.size() + first.size() + second.size();
+    MemoryStore store {.bytes = header + first + second + torn.substr(0, torn.size() / 2)};
+    Require(ShaderStoreFormat::IntactStoreEnd(store, header.size()) == intact,
+            "a budget stop kept a torn frame for runtime appends to follow");
+    Require(ShaderStoreFormat::IntactStoreEnd(store, header.size() + first.size()) == intact,
+            "a budget stop after the first record lost the unread intact record");
+    store.bytes = header + first + second;
+    Require(ShaderStoreFormat::IntactStoreEnd(store, header.size()) == store.bytes.size(),
+            "a budget stop truncated an intact store");
+    auto corrupt = second;
+    corrupt.back() = static_cast<char>(corrupt.back() ^ 0x5a);
+    store.bytes = header + first + corrupt + torn;
+    Require(ShaderStoreFormat::IntactStoreEnd(store, header.size()) == header.size() + first.size(),
+            "a budget stop kept records after a frame whose checksum fails");
+    store.bytes = header + first + std::string(sizeof(ShaderStoreFormat::Frame) - 1, 'x');
+    Require(ShaderStoreFormat::IntactStoreEnd(store, header.size()) == header.size() + first.size(),
+            "a budget stop kept a partial frame header");
+}
+
 }
 
 int main() {
@@ -313,6 +369,7 @@ int main() {
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();
+    BudgetStopKeepsOnlyIntactFrames();
     std::puts("kyty_shim_shader_store_encode: ok");
     return 0;
 }

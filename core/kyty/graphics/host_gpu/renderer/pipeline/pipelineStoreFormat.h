@@ -84,4 +84,24 @@ inline bool DecodeShaderStoreFrame(const Frame& frame, std::span<const uint8_t> 
 	return ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size()) == raw.size();
 }
 
+template <class Store>
+uint64_t IntactStoreEnd(Store& file, uint64_t offset) {
+	std::vector<uint8_t> compressed;
+	if (!file.Seek(offset)) return offset;
+	while (file.Size() - offset >= sizeof(Frame)) {
+		Frame    frame;
+		uint32_t read = 0;
+		file.Read(&frame, sizeof(frame), &read);
+		if (read != sizeof(frame) || frame.compressed_size > file.Size() - offset - sizeof(frame)) break;
+		compressed.resize(frame.compressed_size);
+		file.Read(compressed.data(), frame.compressed_size, &read);
+		if (read != frame.compressed_size || XXH3_64bits(compressed.data(), compressed.size()) != frame.checksum ||
+		    ZSTD_getFrameContentSize(compressed.data(), compressed.size()) != frame.raw_size) {
+			break;
+		}
+		offset += sizeof(frame) + frame.compressed_size;
+	}
+	return offset;
+}
+
 }

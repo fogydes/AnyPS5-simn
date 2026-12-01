@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 
 #include "common/emulatorConfig.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineMemoryBudget.h"
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
@@ -137,48 +138,37 @@ struct PipelineCache::StoreRecord {
 	ShaderTessellationInputInfo        layout;
 };
 
-size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header) {
+size_t PipelineCache::RestoreStoreRecords(Common::File& file, std::span<const uint8_t> header,
+                                          bool& memory_limited) {
 	AssumeProgramsConfined();
-	if (bytes.size() < header.size() || !std::ranges::equal(bytes.first(header.size()), header)) {
-		return 0;
+	std::vector<uint8_t> stored_header(header.size());
+	uint32_t read = 0;
+	if (file.Size() < header.size()) return 0;
+	file.Read(stored_header.data(), static_cast<uint32_t>(stored_header.size()), &read);
+	if (read != header.size() || !std::ranges::equal(stored_header, header)) return 0;
+	uint64_t kept = header.size();
+	while (file.Size() - kept >= sizeof(Frame)) {
+		Frame frame;
+		file.Read(&frame, sizeof(frame), &read);
+		if (read != sizeof(frame) || frame.compressed_size > file.Size() - kept - sizeof(frame)) break;
+		const uint64_t extra = uint64_t {frame.raw_size} * 2 + frame.compressed_size;
+		if (!ShaderWarmupMemoryFits(m_graphics, extra)) {
+			memory_limited = true;
+			return IntactStoreEnd(file, kept);
+		}
+		std::vector<uint8_t> bytes(sizeof(frame) + frame.compressed_size);
+		std::memcpy(bytes.data(), &frame, sizeof(frame));
+		file.Read(bytes.data() + sizeof(frame), frame.compressed_size, &read);
+		if (read != frame.compressed_size) break;
+		StoreRecord record;
+		if (!ReadRecord(bytes, record) || !AddRecord(record)) break;
+		kept += bytes.size();
+		if (!ShaderWarmupMemoryFits(m_graphics)) {
+			memory_limited = true;
+			return IntactStoreEnd(file, kept);
+		}
 	}
-	auto records = bytes.subspan(header.size());
-	constexpr size_t RestoreBatchSize = 4096;
-	const auto threads = Common::ParallelThreads();
-	std::vector<std::span<const uint8_t>> frames;
-	std::vector<StoreRecord> loaded;
-	std::vector<uint8_t> read;
-	while (records.size() >= sizeof(Frame)) {
-		frames.clear();
-		for (auto rest = records; frames.size() < RestoreBatchSize && rest.size() >= sizeof(Frame);) {
-			Frame frame;
-			std::memcpy(&frame, rest.data(), sizeof(frame));
-			if (rest.size() - sizeof(frame) < frame.compressed_size) {
-				break;
-			}
-			frames.push_back(rest.first(sizeof(frame) + frame.compressed_size));
-			rest = rest.subspan(frames.back().size());
-		}
-		if (frames.empty()) break;
-		loaded.resize(frames.size());
-		read.resize(frames.size());
-		Common::ParallelFor(frames.size(), [&](size_t i) { read[i] = ReadRecord(frames[i], loaded[i]) ? 1 : 0; }, threads);
-		size_t kept = 0;
-		while (kept < frames.size() && read[kept] != 0 && AddRecord(loaded[kept])) {
-			records = records.subspan(frames[kept].size());
-			kept++;
-		}
-		for (size_t i = kept + 1; i < frames.size(); i++) {
-			const auto& entry = loaded[i];
-			if (read[i] != 0 && !entry.incompatible &&
-			    (entry.type == Record::Module || entry.type == Record::TableModule)) {
-				DestroyModule(entry.module);
-			}
-		}
-		if (kept != frames.size()) break;
-		loaded.clear();
-	}
-	return bytes.size() - records.size();
+	return kept;
 }
 
 static uint32_t StoredRayTracingMode(const ShaderModule& module) {

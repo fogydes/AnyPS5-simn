@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineMemoryAudit.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 
@@ -11,6 +12,7 @@
 #include "common/file.h"
 #include "common/hackNotice.h"
 #include "common/hostStats.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineMemoryBudget.h"
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/profiler.h"
@@ -285,15 +287,15 @@ struct PipelineCache::ManifestState {
 		            timestamp, reason, Seconds(now - start), startup_done, startup_total);
 	}
 
-	bool WaitForMemory(const std::stop_token& stop) {
+	bool WaitForMemory(const std::stop_token& stop, const GraphicContext& graphics) {
 		std::unique_lock lock(mutex);
-		while (startup && !stop.stop_requested()) {
+		while (!stop.stop_requested()) {
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= next_memory_sample) {
 				next_memory_sample = now + std::chrono::milliseconds(250);
 				if (const auto sample = Common::ReadSystemMemory()) {
 					const bool paused = memory.since.has_value();
-					memory.Sample(now, sample->total, sample->available);
+					memory.Sample(now, sample->available);
 					if (paused != memory.since.has_value()) {
 						ManifestLog("Pipeline manifest: compilation {} ({:.1f} GiB available)",
 						            paused ? "resumed" : "paused", static_cast<double>(sample->available) / (1ull << 30));
@@ -301,12 +303,8 @@ struct PipelineCache::ManifestState {
 					}
 				}
 			}
-			const auto previous = memory.worker;
-			if (memory.Admit(now, std::this_thread::get_id())) {
-				if (memory.worker != previous) ManifestLog("Pipeline manifest: resuming one job under memory pressure");
-				break;
-			}
-			startup_finished.wait_until(lock, stop, next_memory_sample, [&] { return !startup || !memory.since; });
+			if (memory.Admit(now, std::this_thread::get_id()) && ShaderWarmupMemoryFits(graphics)) break;
+			startup_finished.wait_until(lock, stop, next_memory_sample, [] { return false; });
 		}
 		return !stop.stop_requested();
 	}
@@ -790,9 +788,11 @@ void PipelineCache::OpenManifest() {
 	state.scanning.store(!state.code.empty(), std::memory_order_relaxed);
 	state.startup = state.startup_total != state.startup_done && Config::StartupWaitSeconds() != 0;
 	const auto memory_sample = Common::ReadSystemMemory();
-	const auto [workers, large_workers] =
+	const auto [configured_workers, configured_large_workers] =
 	    ManifestWorkerLimits(Common::ParallelThreads(), memory_sample ? memory_sample->total : 0,
 	                         m_large_manifest_workers);
+	const auto workers = std::min<size_t>(configured_workers, 1);
+	const auto large_workers = std::min(configured_large_workers, workers);
 	if (state.startup) {
 		ManifestLog("Pipeline manifest: startup with {} workers, {} jobs ({} modules restored)", workers,
 		            state.startup_total, state.found);
@@ -2988,20 +2988,25 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			}
 			state.running++;
 		}
-		if (compute) {
-			CreateManifestComputePipeline(*compute->module, compute->from_assets, stop);
-		} else if (restore) {
-			if (restore->compute) {
-				CreateManifestComputePipeline(*restore->module, false, stop);
+		{
+			PipelineMemoryAudit audit(compute ? "manifest_compute_pipeline" : restore ? "manifest_restore_pipeline" :
+			                          pipeline ? "manifest_graphics_pipeline" : "manifest_module_compile", index,
+			                          code ? code->size() * sizeof(uint32_t) : 0);
+			if (compute) {
+				CreateManifestComputePipeline(*compute->module, compute->from_assets, stop);
+			} else if (restore) {
+				if (restore->compute) {
+					CreateManifestComputePipeline(*restore->module, false, stop);
+				} else {
+					CreateManifestGraphicsPipeline(restore->key, restore->stages, false, true, stop);
+				}
+			} else if (pipeline) {
+				CreateManifestPipeline(index, stop);
 			} else {
-				CreateManifestGraphicsPipeline(restore->key, restore->stages, false, true, stop);
+				BuildManifestModule(index, *code,
+				                    back_code ? std::span<const uint32_t>(*back_code)
+				                              : std::span<const uint32_t> {}, stop);
 			}
-		} else if (pipeline) {
-			CreateManifestPipeline(index, stop);
-		} else {
-			BuildManifestModule(index, *code,
-			                    back_code ? std::span<const uint32_t>(*back_code)
-			                              : std::span<const uint32_t> {}, stop);
 		}
 		{
 			std::scoped_lock lock(state.mutex);
@@ -3013,6 +3018,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			}
 			FinishStartupIfIdle();
 		}
+		state.startup_finished.notify_all();
 		ManifestProgress(false);
 	}
 }
@@ -3130,7 +3136,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		finish(compiled, false);
 		return;
 	}
-	if (!state.WaitForMemory(stop)) return;
+	if (!state.WaitForMemory(stop, m_graphics)) return;
 	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
 	std::optional<ShaderModule>                       module;
 	const auto what = fmt::format("module {:016x}", record.code_hash);
@@ -3247,7 +3253,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 #endif
 				return cache_hit;
 		                              },
-		                              [&] { return state.WaitForMemory(stop); });
+		                              [&] { return state.WaitForMemory(stop, m_graphics); });
 		if (claim == ManifestPipelineClaim::Claimed && !cache_hit) {
 			CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
 		}
@@ -3312,7 +3318,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 				cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
 				return cache_hit;
 		                              },
-		                              [&] { return state.WaitForMemory(stop); });
+		                              [&] { return state.WaitForMemory(stop, m_graphics); });
 		if (claim == ManifestPipelineClaim::Claimed) {
 			if (!cache_hit) CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 		}
@@ -3357,7 +3363,7 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
 	backlog.running   = state.running;
 	backlog.startup_total = state.startup ? state.startup_total : 0;
 	backlog.startup_done  = state.startup_done;
-	backlog.memory_paused = state.startup && state.memory.since.has_value();
+	backlog.memory_paused = state.memory.since.has_value();
 	backlog.scanning  = state.scanning.load(std::memory_order_acquire);
 	for (const auto index: state.module_jobs) {
 		backlog.compute_modules += state.warm_modules[index].stage == ShaderType::Compute ? 1u : 0u;

@@ -11,8 +11,12 @@
 
 #include <array>
 #include <cinttypes>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <string_view>
 #include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
@@ -24,6 +28,32 @@ constexpr size_t WATCHES_RESERVE_CHUNK   = 0x1000;
 
 constexpr vk::AccessFlags MEMORY_ACCESS =
     vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+
+void AuditBuffer(GraphicContext& graphics, const char* event, uint64_t bytes, MemoryUsage usage,
+                 vk::Result result = vk::Result::eSuccess) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PIPELINE_COMPILE_AUDIT");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	if (!enabled || bytes < (64ull << 20)) return;
+	const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+	    std::chrono::system_clock::now().time_since_epoch()).count();
+	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
+	const auto count = graphics.GetHeapUsage(heaps);
+	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> main {}, spill {};
+	vmaGetHeapBudgets(graphics.allocator, main.data());
+	if (graphics.spill_allocator != nullptr) vmaGetHeapBudgets(graphics.spill_allocator, spill.data());
+	for (uint32_t heap = 0; heap < count; ++heap) {
+		std::fprintf(stderr, "[memory-audit] epoch_ms=%lld event=%s requested=%" PRIu64
+		             " memory_usage=%u result=%d heap=%u usage=%" PRIu64 " budget=%" PRIu64
+		             " blocks=%" PRIu64 " allocations=%" PRIu64 "\n",
+		             static_cast<long long>(stamp), event, bytes, static_cast<unsigned>(usage),
+		             static_cast<int>(result), heap, heaps[heap].usage, heaps[heap].budget,
+		             static_cast<uint64_t>(main[heap].statistics.blockBytes + spill[heap].statistics.blockBytes),
+		             static_cast<uint64_t>(main[heap].statistics.allocationBytes + spill[heap].statistics.allocationBytes));
+	}
+	std::fflush(stderr);
+}
 
 [[nodiscard]] VmaAllocationCreateFlags AllocationFlags(MemoryUsage usage) {
 	switch (usage) {
@@ -243,6 +273,7 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 	const auto usage    = m_usage;
 	const auto size     = m_size;
 	EXIT_IF(graphics.allocator == nullptr || size == 0);
+	AuditBuffer(graphics, "buffer-before", size, usage);
 
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
@@ -416,11 +447,13 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 		}
 	}
 	if (result != vk::Result::eSuccess) {
+		AuditBuffer(graphics, "buffer-failed", size, usage, result);
 		graphics.LogMemoryBudget();
 		EXIT("Buffer allocation failed: %s, size=%" PRIu64 ", memory_usage=%u, flags=0x%x\n",
 		     vk::to_string(result).c_str(), size, static_cast<unsigned>(usage),
 		     static_cast<unsigned>(static_cast<VkBufferUsageFlags>(flags)));
 	}
+	AuditBuffer(graphics, "buffer-after", size, usage, result);
 
 	m_buffer = native_buffer;
 	if (with_bda) {

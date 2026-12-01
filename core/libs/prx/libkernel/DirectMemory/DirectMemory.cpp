@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -2019,12 +2020,31 @@ static bool TouchPages(std::uintptr_t start, std::uintptr_t end, std::size_t pag
     return true;
 }
 
+static void AuditDirectMemory(const char* phase, std::uintptr_t address, std::size_t mappedBytes, std::size_t selectedBytes) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("KYTY_PIPELINE_COMPILE_AUDIT");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    if (!enabled) return;
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    const bool available = GlobalMemoryStatusEx(&memory) != FALSE;
+    const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::fprintf(stderr, "[memory-audit] epoch_ms=%lld event=%s address=0x%llx mapped=%zu selected=%zu system_valid=%d physical_available=%llu commit_available=%llu\n",
+                 static_cast<long long>(stamp), phase, static_cast<unsigned long long>(address), mappedBytes,
+                 selectedBytes, static_cast<int>(available), memory.ullAvailPhys, memory.ullAvailPageFile);
+    std::fflush(stderr);
+}
+
 static void PopulateDirectMapping(std::uintptr_t address, std::size_t mappedBytes) {
+    AuditDirectMemory("direct-map", address, mappedBytes, 0);
     if (!PopulatesDirectMappings()) return;
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const std::size_t pageBytes = system.dwPageSize;
     const std::size_t bytes = ResidentRoom(mappedBytes, pageBytes);
+    AuditDirectMemory("direct-populate-before", address, mappedBytes, bytes);
     if (bytes < mappedBytes) {
         static std::once_flag noted;
         std::call_once(noted, [bytes, mappedBytes] { std::fprintf(stderr, "[memory] direct memory: %zu MiB of a %zu MiB mapping populated, so at least a quarter of host memory stays available; the rest, and what later mappings do not fit, stays paged on demand\n", bytes >> 20, mappedBytes >> 20); });
@@ -2048,6 +2068,7 @@ static void PopulateDirectMapping(std::uintptr_t address, std::size_t mappedByte
     }
     populate();
     for (auto& thread : threads) thread.join();
+    AuditDirectMemory(stopped.load(std::memory_order_relaxed) ? "direct-populate-stopped" : "direct-populate-after", address, mappedBytes, bytes);
 }
 #endif
 

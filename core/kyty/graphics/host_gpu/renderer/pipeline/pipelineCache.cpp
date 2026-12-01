@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineMemoryAudit.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineMemoryBudget.h"
 #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
@@ -1967,6 +1969,7 @@ PipelineCache::~PipelineCache() {
 }
 
 bool PipelineCache::InitializeDriverCache() {
+	PipelineMemoryAudit audit("driver_cache_load");
 	const auto title_id = PipelineCacheTitleId();
 	if (title_id.empty()) {
 		return false;
@@ -1995,7 +1998,8 @@ bool PipelineCache::InitializeDriverCache() {
 		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
 		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
 		if (file_size >= signature.size() + sizeof(uint64_t) &&
-		    file_size <= std::numeric_limits<uint32_t>::max()) {
+		    file_size <= std::numeric_limits<uint32_t>::max() &&
+		    ShaderWarmupMemoryFits(m_graphics, file_size * 2)) {
 			std::string cached_signature(signature.size(), '\0');
 			uint64_t    payload_hash = 0;
 			initial_data.resize(file_size - signature.size() - sizeof(payload_hash));
@@ -2018,7 +2022,8 @@ bool PipelineCache::InitializeDriverCache() {
 			}
 		} else {
 			file.Close();
-			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
+			PipelineCacheLog("Vulkan pipeline cache: skipped {} (size or memory reserve); disk cache preserved", path);
+			m_driver_cache_path.clear();
 		}
 	}
 
@@ -2869,6 +2874,7 @@ bool PipelineCache::WaitForCompile(const ProgramKey& key) {
 
 template <typename InputInfo>
 void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
+	PipelineMemoryAudit audit("runtime_module_compile", job.params.hash);
 	std::optional<ShaderModule>                       module;
 	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
 	std::vector<uint32_t>                             spirv;
@@ -3492,6 +3498,7 @@ PipelineCache::TableProgram PipelineCache::GetTableProgram(
 
 template <typename InputInfo>
 void PipelineCache::RunTableJob(CompileJob& job, InputInfo& input_info) {
+	PipelineMemoryAudit audit("runtime_table_compile", job.params.hash);
 	std::optional<ShaderModule> module;
 	std::string                 refusal;
 	std::vector<uint32_t>       spirv;

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <string_view>
 #include <charconv>
+#include <chrono>
 #include <atomic>
 #include <array>
 #include <cinttypes>
@@ -165,6 +166,38 @@ void ReadHeapBudgets(const GraphicContext& graphics, std::array<VmaBudget, VK_MA
 	}
 }
 
+}
+
+static bool MemoryAuditEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PIPELINE_COMPILE_AUDIT");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled;
+}
+
+static void AuditMemory(const GraphicContext& graphics, const char* event, bool force = false) {
+	if (!MemoryAuditEnabled()) return;
+	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets {};
+	ReadHeapBudgets(graphics, budgets);
+	uint64_t bytes = 0;
+	for (const auto& budget: budgets) bytes += budget.statistics.blockBytes;
+	static std::mutex mutex;
+	static uint64_t previous = UINT64_MAX;
+	std::lock_guard lock(mutex);
+	if (!force && previous != UINT64_MAX && (bytes > previous ? bytes - previous : previous - bytes) < (64ull << 20)) return;
+	previous = bytes;
+	const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+	    std::chrono::system_clock::now().time_since_epoch()).count();
+	for (uint32_t heap = 0; heap < graphics.physical_device_memory_properties.memoryHeapCount; ++heap) {
+		const auto& budget = budgets[heap];
+		std::fprintf(stderr, "[memory-audit] epoch_ms=%lld event=%s heap=%u usage=%llu budget=%llu blocks=%llu allocations=%llu count=%u\n",
+		             static_cast<long long>(stamp), event, heap,
+		             static_cast<unsigned long long>(budget.usage), static_cast<unsigned long long>(budget.budget),
+		             static_cast<unsigned long long>(budget.statistics.blockBytes),
+		             static_cast<unsigned long long>(budget.statistics.allocationBytes), budget.statistics.allocationCount);
+	}
+	std::fflush(stderr);
 }
 
 static uint64_t MemoryBudgetCap() {
@@ -440,6 +473,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
                                  bool bindless) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
+	AuditMemory(*this, "image-before");
 	image.spilled = false;
 
 	VmaAllocationCreateInfo alloc_info {};
@@ -478,6 +512,12 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		}
 		if (result != vk::Result::eSuccess) {
 			DestroyRecycledImages(allocator);
+			if (MemoryAuditEnabled()) {
+				std::fprintf(stderr, "[memory-audit] event=image-retry width=%u height=%u depth=%u format=%u mips=%u result=%d\n",
+				             image_info.extent.width, image_info.extent.height, image_info.extent.depth,
+				             static_cast<unsigned>(image_info.format), image_info.mipLevels, static_cast<int>(result));
+				AuditMemory(*this, "image-retry", true);
+			}
 			result = static_cast<vk::Result>(vmaCreateImage(
 			    allocator, create, &alloc_info, &native_image, &image.allocation, nullptr));
 		}
@@ -515,6 +555,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		if (result != vk::Result::eSuccess) {
 			image.image = native_image;
 			LogMemoryBudget();
+			AuditMemory(*this, "image-failed", true);
 			return false;
 		}
 	}
@@ -531,6 +572,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	image.flags      = image_info.flags;
 	image.state      = {.layout = image_info.initialLayout};
 	image.subresource_states.clear();
+	AuditMemory(*this, "image-after");
 
 	return true;
 }

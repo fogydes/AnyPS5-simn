@@ -550,21 +550,24 @@ std::optional<SystemMemory> ReadSystemMemory() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	MEMORYSTATUSEX memory {};
 	memory.dwLength = sizeof(memory);
-	if (GlobalMemoryStatusEx(&memory)) return SystemMemory {memory.ullTotalPhys, memory.ullAvailPhys};
+	if (GlobalMemoryStatusEx(&memory)) return SystemMemory {memory.ullTotalPhys, memory.ullAvailPhys, memory.ullAvailPageFile};
 #elif defined(__APPLE__)
 	PlatformState state;
 	HostStats stats;
 	SampleSystemMemory(state.host, stats);
 	if (stats.system_memory_total && stats.system_memory_used) {
 		const auto total = *stats.system_memory_total;
-		return SystemMemory {total, total - std::min(total, *stats.system_memory_used)};
+		return SystemMemory {total, total - std::min(total, *stats.system_memory_used), total - std::min(total, *stats.system_memory_used)};
 	}
 #else
 	const auto memory = ReadProcValues("/proc/meminfo");
 	const auto total = Find(memory, "MemTotal");
 	const auto available = Find(memory, "MemAvailable");
 	if (total && available && *available <= *total) {
-		return LimitToMemoryControlGroup({*total, *available});
+		const auto limit = Find(memory, "CommitLimit");
+		const auto committed = Find(memory, "Committed_AS");
+		const auto commit = limit && committed ? *limit - std::min(*limit, *committed) : 0;
+		return LimitToMemoryControlGroup({*total, *available, commit});
 	}
 #endif
 	return std::nullopt;

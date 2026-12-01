@@ -61,6 +61,7 @@ struct HostStats {
 struct SystemMemory {
 	uint64_t total;
 	uint64_t available;
+	uint64_t commit_available;
 };
 
 [[nodiscard]] std::optional<SystemMemory> ReadSystemMemory();

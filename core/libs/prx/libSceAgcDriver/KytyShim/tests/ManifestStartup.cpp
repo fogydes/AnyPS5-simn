@@ -83,33 +83,54 @@ void VideoWait() {
 	Check(wait.ReleaseReason(start + 900s) == "timed out", "progress cannot extend the maximum wait");
 }
 
+void WarmupBudget() {
+	constexpr uint64_t MiB = 1ull << 20;
+	Check(ShaderWarmupBudgetFits(4096 * MiB, 8192 * MiB, 4096 * MiB), "healthy warmup admitted");
+	Check(!ShaderWarmupBudgetFits(2304 * MiB, 8192 * MiB, 4096 * MiB), "physical reserve boundary");
+	Check(!ShaderWarmupBudgetFits(4096 * MiB, 3328 * MiB, 4096 * MiB), "commit reserve boundary");
+	Check(!ShaderWarmupBudgetFits(4096 * MiB, 8192 * MiB, 1280 * MiB), "GPU reserve boundary");
+	Check(!ShaderWarmupBudgetFits(0, 8192 * MiB, 4096 * MiB), "missing physical telemetry fails closed");
+	Check(!ShaderWarmupBudgetFits(4096 * MiB, 0, 4096 * MiB), "missing commit telemetry fails closed");
+	Check(!ShaderWarmupBudgetFits(4096 * MiB, 8192 * MiB, 0), "missing GPU telemetry fails closed");
+	Check(!ShaderWarmupBudgetFits(4096 * MiB, 8192 * MiB, 4096 * MiB, UINT64_MAX), "oversized request cannot overflow");
+	Check(!ShaderWarmupBudgetFits(4096 * MiB, 8192 * MiB, 4096 * MiB, 1792 * MiB + 1), "decoded record must fit");
+	Check(ShaderWarmupBudgetFits(4096 * MiB, 8192 * MiB, 4096 * MiB, 1792 * MiB), "exact headroom fits");
+}
+
 void MemoryPause() {
+	constexpr uint64_t MiB = 1ull << 20;
 	constexpr uint64_t GiB = uint64_t {1} << 30;
 	const auto now = ManifestMemoryPause::Clock::time_point {};
 	const auto first = std::this_thread::get_id();
 	std::thread second_thread([] {});
 	const auto second = second_thread.get_id();
 	second_thread.join();
-	const auto [low_16, high_16] = Libs::Graphics::ManifestPauseThresholds(16 * GiB);
-	Check(low_16 == 4 * GiB && high_16 == 16 * GiB / 3, "16 GiB hosts use fractional pause thresholds");
-	const auto [low_32, high_32] = Libs::Graphics::ManifestPauseThresholds(32 * GiB);
-	Check(low_32 == 12 * GiB && high_32 == 14 * GiB, "larger hosts retain absolute pause thresholds");
-	for (const auto total: {16 * GiB, 32 * GiB}) {
-		const auto [low, high] = Libs::Graphics::ManifestPauseThresholds(total);
-		ManifestMemoryPause memory;
-		memory.Sample(now, total, low);
-		Check(memory.Admit(now, first), "work starts at the low threshold");
-		memory.Sample(now, total, low - 1);
-		Check(!memory.Admit(now + 29s, first), "work pauses below the low threshold");
-		memory.Sample(now + 30s, total, high);
-		Check(memory.Admit(now + 30s, first), "a persistent pause admits one worker");
-		Check(!memory.Admit(now + 31s, second), "other workers wait under pressure");
-		Check(memory.Admit(now + 31s, first), "a worker can finish its nested pipeline work");
-		memory.Finished(first);
-		Check(memory.Admit(now + 31s, second), "the next worker can make progress");
-		memory.Sample(now + 32s, total, high + 1);
-		Check(memory.Admit(now + 32s, first), "all workers resume above the high threshold");
-	}
+	const auto [low, high] = Libs::Graphics::ManifestPauseThresholds();
+	Check(low == 2304 * MiB && high == 2816 * MiB, "pause thresholds track the enforced reserve");
+	ManifestMemoryPause memory;
+	memory.Sample(now, low);
+	Check(memory.Admit(now, first), "work starts at the low threshold");
+	memory.Sample(now, low - 1);
+	Check(!memory.Admit(now + 29s, first), "work pauses below the low threshold");
+	memory.Sample(now + 30s, high - 1);
+	Check(!memory.Admit(now + 30s, first), "hysteresis keeps work paused below recovery threshold");
+	Check(!memory.Admit(now + 31s, second), "all workers wait under pressure");
+	memory.Finished(first);
+	Check(!memory.Admit(now + 31s, second), "workers remain gated until recovery");
+	memory.Sample(now + 32s, high + 1);
+	Check(memory.Admit(now + 32s, first), "all workers resume above the high threshold");
+	ManifestMemoryPause recovered;
+	recovered.Sample(now, low - 1);
+	recovered.Sample(now + 1s, 2867 * MiB);
+	Check(recovered.Admit(now + 1s, first), "2.8 GiB free resumes work above the 2.75 GiB threshold");
+	ManifestMemoryPause serialized;
+	serialized.Admit(now, first);
+	serialized.Sample(now, 4 * GiB - 1);
+	serialized.Sample(now + 1s, 16 * GiB / 3 + 1);
+	Check(!serialized.Admit(now + 1s, second), "recovered memory does not admit a second concurrent worker");
+	Check(serialized.Admit(now + 1s, first), "the admitted worker can resume after recovery");
+	serialized.Finished(first);
+	Check(serialized.Admit(now + 1s, second), "the next worker starts after the previous job finishes");
 	const auto [low_workers, low_large] = Libs::Graphics::ManifestWorkerLimits(24, 16 * GiB, 6);
 	Check(low_workers == 6 && low_large == 2, "16 GiB hosts cap manifest and large workers");
 	const auto [high_workers, high_large] = Libs::Graphics::ManifestWorkerLimits(24, 32 * GiB, 6);
@@ -192,6 +213,7 @@ int main() {
 	ManifestDiscovery();
 	ModuleScheduling();
 	VideoWait();
+	WarmupBudget();
 	MemoryPause();
 	PipelineAdmission();
 	return 0;
