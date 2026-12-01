@@ -1023,6 +1023,9 @@ if(BUILD_TESTING)
         add_test(NAME kyty_sampler_candidates COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_sampler_candidates.py)
         set_tests_properties(kyty_sampler_candidates PROPERTIES TIMEOUT 30)
+        add_test(NAME kyty_manifest_variants COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_manifest_variants.py)
+        set_tests_properties(kyty_manifest_variants PROPERTIES TIMEOUT 30)
         add_test(NAME kyty_pgo COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_pgo.py)
         set_tests_properties(kyty_pgo PROPERTIES TIMEOUT 30)
