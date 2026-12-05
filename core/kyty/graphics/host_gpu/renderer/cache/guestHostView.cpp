@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <string_view>
@@ -53,6 +54,20 @@ uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bit
 	return UINT32_MAX;
 }
 
+uint64_t HeapBudgetCap() {
+	const char* value = std::getenv("KYTY_HOST_IMPORT_BUDGET_MB");
+	if (value == nullptr || value[0] == '\0') return UINT64_MAX;
+	const std::string_view text(value);
+	uint64_t               mib = 0;
+	const auto [end, error]    = std::from_chars(text.data(), text.data() + text.size(), mib, 10);
+	if (error != std::errc() || end != text.data() + text.size() || mib == 0 || mib > (UINT64_MAX >> 20u)) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-host-view] KYTY_HOST_IMPORT_BUDGET_MB: '{}' is not a positive number of MiB; the driver budget applies\n", value));
+		return UINT64_MAX;
+	}
+	return mib << 20u;
+}
+
 bool WindowsViewImports() noexcept {
 #ifdef _WIN32
 #ifndef ANYPS5_KYTY_DLL
@@ -77,7 +92,7 @@ bool HostImportAuditEnabled() noexcept {
 GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& scheduler, StreamBuffer& staging, uint64_t base,
                              uint64_t size)
     : m_graphics(graphics), m_scheduler(scheduler), m_staging(staging), m_base(base), m_size(size),
-      m_alignment(graphics.host_pointer_alignment) {
+      m_alignment(graphics.host_pointer_alignment), m_heap_budget_cap(HeapBudgetCap()) {
 	if (size == 0) return;
 	m_chunks.resize((size + (uint64_t {1} << ChunkBits) - 1) >> ChunkBits);
 	m_root = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, TableUsage,
@@ -451,6 +466,11 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 		                          : "the buffer does not fit the size of its host pages");
 		return false;
 	}
+	if (!FitsHeap(type, bytes)) {
+		Destroy(import);
+		Refuse(guest, bytes, "it would pass the budget of its memory heap");
+		return false;
+	}
 	const vk::MemoryAllocateFlagsInfo flags {.pNext = import_info, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
 	const vk::MemoryAllocateInfo allocate {.pNext = &flags, .allocationSize = bytes, .memoryTypeIndex = type};
 	const auto allocated = device.allocateMemory(&allocate, nullptr, &import.memory);
@@ -481,6 +501,27 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	import.host    = host;
 	import.backing = backing;
 	return true;
+}
+
+bool GuestHostView::FitsHeap(uint32_t type, uint64_t bytes) {
+	if (!m_graphics.memory_budget_ext_enabled) return true;
+	const auto                                  heap = m_graphics.physical_device_memory_properties.memoryTypes[type].heapIndex;
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgets {};
+	vk::PhysicalDeviceMemoryProperties2         memory {.pNext = &budgets};
+	m_graphics.physical_device.getMemoryProperties2(&memory);
+	const uint64_t reported = budgets.heapBudget[heap] != 0 ? budgets.heapBudget[heap] : UINT64_MAX;
+	const uint64_t budget   = std::min(reported, m_heap_budget_cap);
+	if (budget == UINT64_MAX) return true;
+	const uint64_t limit = budget > HeapMargin ? budget - HeapMargin : 0;
+	const uint64_t usage = budgets.heapUsage[heap];
+	if (usage <= limit && bytes <= limit - usage) return true;
+	if (!m_heap_full_logged.exchange(true, std::memory_order_relaxed)) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-host-view] memory heap {} uses {} of a {} byte budget; host imports that would take it past {} bytes are "
+		    "refused\n",
+		    heap, usage, budget, limit));
+	}
+	return false;
 }
 
 void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,

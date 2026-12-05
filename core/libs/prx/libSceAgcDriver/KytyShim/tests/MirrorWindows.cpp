@@ -2539,6 +2539,125 @@ const char* CheckAliasedImports(GraphicContext& graphics) {
 	return failure;
 #endif
 }
+
+void SetHeapBudgetCap(const char* mib) {
+#ifdef _WIN32
+	_putenv_s("KYTY_HOST_IMPORT_BUDGET_MB", mib == nullptr ? "" : mib);
+#else
+	if (mib == nullptr) {
+		unsetenv("KYTY_HOST_IMPORT_BUDGET_MB");
+	} else {
+		setenv("KYTY_HOST_IMPORT_BUDGET_MB", mib, 1);
+	}
+#endif
+}
+
+const char* CheckHeapBudget(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t Bytes = 4 * GuestHostView::PageSize;
+	{
+		RenderContext    renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		const auto* view = renderer.GetBufferCache().GetGuestHostView();
+		if (view == nullptr || !view->Enabled()) {
+			g_unchecked = "the device does not import host memory";
+			return nullptr;
+		}
+		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
+		renderer.PrepareBda(false, false);
+		const bool imported = view->Lookup(address) != 0 && view->Totals().refused == 0;
+		renderer.UnmapMemory(address, Bytes);
+		Finish(scheduler);
+		if (!imported) return "an import that fits the budget of its memory heap was refused";
+	}
+	SetHeapBudgetCap("1");
+	RenderContext renderer(graphics);
+	SetHeapBudgetCap(nullptr);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       cache  = renderer.GetBufferCache();
+	auto&       mirror = *cache.GetGuestMirror();
+	const auto* view   = cache.GetGuestHostView();
+	if (view == nullptr || !view->Enabled()) return "the device stopped importing host memory under a lower heap budget";
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
+	const auto before = view->Totals();
+	const auto check  = [&]() -> const char* {
+		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
+		renderer.PrepareBda(false, false);
+		const auto after = view->Totals();
+		if (view->Lookup(address) != 0 || after.bytes != before.bytes) return "an import that passes the budget of its memory heap was made";
+		if (after.refused == before.refused) return "an import that passes the budget of its memory heap was not refused";
+		renderer.PrepareBda(false, true);
+		if (!mirror.Requested(address, Bytes)) return "a range refused for the heap budget was not requested in the mirror";
+		Finish(scheduler);
+		if (!Bound(mirror, address, Bytes)) return "a range refused for the heap budget was not bound in the mirror";
+		AddressReader reader(graphics, scheduler, 16);
+		for (const uint64_t at: {uint64_t {0}, Bytes / 2, Bytes - 16}) {
+			reader.Record(scheduler, mirror.DeviceAddress() + mirror.Offset(address + at), 16);
+			Finish(scheduler);
+			if (!ReadsPattern(reader.Words(16), at / sizeof(uint32_t))) {
+				return "the GPU does not read a range refused for the heap budget through the mirror";
+			}
+		}
+		return nullptr;
+	};
+	const auto* failure = check();
+	renderer.UnmapMemory(address, Bytes);
+	Finish(scheduler);
+	return failure;
+}
+
+uint64_t MapGuestFixture() {
+	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
+	void*              guest   = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, GuestBytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) return 0;
+	return Fixture;
+}
+}
+
+extern "C" int RunKytyHeapBudgetTest() {
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	auto&                           graphics = gpu.graphics;
+	if (const auto* unavailable = gpu.Initialize(false, true, true)) {
+		std::printf("%s: skipped, %s\n", Name, unavailable);
+		return 77;
+	}
+	if (!graphics.memory_budget_ext_enabled) {
+		std::printf("%s: skipped, the device reports no memory budget\n", Name);
+		return 77;
+	}
+	if (!graphics.CreateAllocator()) {
+		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", Name);
+		return 1;
+	}
+	const auto address = MapGuestFixture();
+	if (address == 0) {
+		std::fprintf(stderr, "%s: FAILED: could not map guest backing\n", Name);
+		return 1;
+	}
+	const auto* failure = CheckHeapBudget(graphics, address);
+	if (sceKernelMunmap(address, GuestBytes) != 0) {
+		std::fprintf(stderr, "%s: FAILED: could not unmap guest backing\n", Name);
+		return 1;
+	}
+	if (failure != nullptr) {
+		std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+		return 1;
+	}
+	if (!g_unchecked.empty()) {
+		std::printf("%s: skipped, %s\n", Name, g_unchecked.c_str());
+		return 77;
+	}
+	std::printf("%s: heap budget ok\n", Name);
+	return 0;
 }
 
 extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
