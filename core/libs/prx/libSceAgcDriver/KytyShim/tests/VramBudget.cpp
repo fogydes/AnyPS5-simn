@@ -1256,3 +1256,243 @@ extern "C" int RunKytyBufferBudgetPreflightTest() {
 	std::printf("%s: ok\n", Name);
 	return 0;
 }
+
+namespace {
+
+bool CreateLimitedAllocatorsForTest(GraphicContext& graphics, uint64_t local_limit, uint32_t& local_heap_out) {
+	const auto& heaps = graphics.physical_device_memory_properties;
+	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits {};
+	limits.fill(VK_WHOLE_SIZE);
+	local_heap_out = UINT32_MAX;
+	for (uint32_t heap = 0; heap < heaps.memoryHeapCount; ++heap) {
+		if ((heaps.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) &&
+		    heaps.memoryHeaps[heap].size >= local_limit * 2) {
+			limits[heap] = local_limit;
+			if (local_heap_out == UINT32_MAX) local_heap_out = heap;
+		}
+	}
+	if (local_heap_out == UINT32_MAX) return false;
+	VmaVulkanFunctions functions {};
+	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
+	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	VmaAllocatorCreateInfo create {};
+	create.instance                    = graphics.instance;
+	create.physicalDevice              = graphics.physical_device;
+	create.device                      = graphics.device;
+	create.pVulkanFunctions            = &functions;
+	create.vulkanApiVersion            = VULKAN_TARGET_API_VERSION;
+	create.flags                       = graphics.memory_budget_ext_enabled ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0;
+	create.preferredLargeHeapBlockSize = 64 * MiB;
+	create.pHeapSizeLimit              = limits.data();
+	if (vmaCreateAllocator(&create, &graphics.allocator) != VK_SUCCESS) return false;
+	create.pHeapSizeLimit = nullptr;
+	if (vmaCreateAllocator(&create, &graphics.spill_allocator) != VK_SUCCESS) {
+		vmaDestroyAllocator(graphics.allocator);
+		graphics.allocator = nullptr;
+		return false;
+	}
+	return true;
+}
+
+bool AllocateLocalBuffer(GraphicContext& graphics, uint64_t bytes, VkBuffer& buffer, VmaAllocation& allocation) {
+	const VkBufferCreateInfo info {
+	    .sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	    .size        = bytes,
+	    .usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+	VmaAllocationCreateInfo alloc_info {};
+	alloc_info.usage         = VMA_MEMORY_USAGE_AUTO;
+	alloc_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	return vmaCreateBuffer(graphics.allocator, &info, &alloc_info, &buffer, &allocation, nullptr) == VK_SUCCESS;
+}
+
+std::array<uint64_t, 2> ReadHeapUsages(const GraphicContext& graphics, uint32_t local_heap, uint32_t host_heap) {
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
+	vk::PhysicalDeviceMemoryProperties2         props {.pNext = &budget};
+	graphics.physical_device.getMemoryProperties2(&props);
+	return {budget.heapUsage[local_heap], budget.heapUsage[host_heap]};
+}
+
+}
+
+extern "C" int RunKytyTextureSpillThresholdTest() {
+	constexpr const char* Name = "kyty_shim_texture_spill_threshold";
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+
+	constexpr uint64_t LocalLimit = 64 * MiB;
+	const vk::ImageCreateInfo tex_info {
+	    .imageType     = vk::ImageType::e2D,
+	    .format        = vk::Format::eR8G8B8A8Unorm,
+	    .extent        = {1024, 1024, 1},
+	    .mipLevels     = 1,
+	    .arrayLayers   = 1,
+	    .samples       = vk::SampleCountFlagBits::e1,
+	    .tiling        = vk::ImageTiling::eOptimal,
+	    .usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+	    .sharingMode   = vk::SharingMode::eExclusive,
+	    .initialLayout = vk::ImageLayout::eUndefined};
+
+	{
+		KytyShimTests::TestVulkanDevice gpu;
+		if (const auto* reason = gpu.Initialize(false, false, true)) {
+			std::fprintf(stderr, "%s: %s\n", Name, reason);
+			return std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr ? 1 : 77;
+		}
+		auto& graphics = gpu.graphics;
+		if (!graphics.memory_budget_ext_enabled || graphics.NonDeviceLocalMemoryTypes() == 0) {
+			std::fprintf(stderr, "%s: skipped, memory budget or host memory unavailable\n", Name);
+			return 77;
+		}
+		uint32_t local_heap = UINT32_MAX;
+		if (!CreateLimitedAllocatorsForTest(graphics, LocalLimit, local_heap)) {
+			std::fprintf(stderr, "%s: skipped, no device-local heap >= 128 MiB\n", Name);
+			return 77;
+		}
+		uint32_t host_heap = 0;
+		for (uint32_t h = 0; h < graphics.physical_device_memory_properties.memoryHeapCount; ++h) {
+			if (!(graphics.physical_device_memory_properties.memoryHeaps[h].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+				host_heap = h;
+				break;
+			}
+		}
+
+		VkBuffer      buf = VK_NULL_HANDLE;
+		VmaAllocation alloc = nullptr;
+		if (!AllocateLocalBuffer(graphics, 34 * MiB, buf, alloc)) {
+			graphics.DestroyAllocator();
+			std::fprintf(stderr, "%s: FAILED: could not allocate 34 MiB device-local buffer\n", Name);
+			return 1;
+		}
+
+		VulkanImage live_heap_tex {};
+		const bool  live_ok = graphics.CreateImage(tex_info, live_heap_tex, ImageAllocation::HeapTexture);
+		if (!live_ok || live_heap_tex.spilled || !live_heap_tex.charge.local) {
+			if (live_ok) graphics.DeleteImage(live_heap_tex);
+			vmaDestroyBuffer(graphics.allocator, buf, alloc);
+			graphics.DestroyAllocator();
+			std::fprintf(stderr, "%s: FAILED: heap texture spilled at half the allocator limit under live memory budget\n", Name);
+			return 1;
+		}
+		graphics.DeleteImage(live_heap_tex);
+		(void)graphics.TrimRecycledImages();
+
+		VramBudgetTestAccess::SetReportedMemory(graphics, 100 * MiB, 40 * MiB);
+		VulkanImage uncrowded_tex {};
+		const bool  uncrowded_ok = graphics.CreateImage(tex_info, uncrowded_tex, ImageAllocation::HeapTexture);
+		VulkanImage uncrowded_reg {};
+		const bool  reg_ok = graphics.CreateImage(tex_info, uncrowded_reg, ImageAllocation::Texture);
+		if (!uncrowded_ok || uncrowded_tex.spilled || !uncrowded_tex.charge.local ||
+		    !reg_ok || uncrowded_reg.spilled || !uncrowded_reg.charge.local) {
+			if (uncrowded_ok) graphics.DeleteImage(uncrowded_tex);
+			if (reg_ok) graphics.DeleteImage(uncrowded_reg);
+			vmaDestroyBuffer(graphics.allocator, buf, alloc);
+			graphics.DestroyAllocator();
+			std::fprintf(stderr, "%s: FAILED: texture spilled while local usage was below HeapImageThreshold\n", Name);
+			return 1;
+		}
+		graphics.DeleteImage(uncrowded_tex);
+		graphics.DeleteImage(uncrowded_reg);
+		(void)graphics.TrimRecycledImages();
+
+		VramBudgetTestAccess::SetReportedMemory(graphics, 100 * MiB, 70 * MiB);
+		const vk::ImageCreateInfo probe_info {
+		    .imageType     = vk::ImageType::e2D,
+		    .format        = vk::Format::eR8G8B8A8Unorm,
+		    .extent        = {4096, 4096, 1},
+		    .mipLevels     = 1,
+		    .arrayLayers   = 1,
+		    .samples       = vk::SampleCountFlagBits::e1,
+		    .tiling        = vk::ImageTiling::eOptimal,
+		    .usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+		    .sharingMode   = vk::SharingMode::eExclusive,
+		    .initialLayout = vk::ImageLayout::eUndefined};
+		const auto  before_usage = ReadHeapUsages(graphics, local_heap, host_heap);
+		VulkanImage crowded_tex {};
+		const bool  crowded_ok = graphics.CreateImage(probe_info, crowded_tex, ImageAllocation::HeapTexture);
+		const auto  after_usage = ReadHeapUsages(graphics, local_heap, host_heap);
+		std::printf("%s: host-spilled 64MiB optimal texture spilled=%d local=%d bytes=%llu delta heap0=%+lld heap1=%+lld bytes\n",
+		            Name, crowded_tex.spilled ? 1 : 0, crowded_tex.charge.local ? 1 : 0,
+		            static_cast<unsigned long long>(crowded_tex.charge.bytes),
+		            static_cast<long long>(after_usage[0]) - static_cast<long long>(before_usage[0]),
+		            static_cast<long long>(after_usage[1]) - static_cast<long long>(before_usage[1]));
+		VulkanImage crowded_reg {};
+		const bool  crowded_reg_ok = graphics.CreateImage(tex_info, crowded_reg, ImageAllocation::Texture);
+		if (!crowded_ok || !crowded_tex.spilled || crowded_tex.charge.local ||
+		    !crowded_reg_ok || !crowded_reg.spilled || crowded_reg.charge.local) {
+			if (crowded_ok) graphics.DeleteImage(crowded_tex);
+			if (crowded_reg_ok) graphics.DeleteImage(crowded_reg);
+			vmaDestroyBuffer(graphics.allocator, buf, alloc);
+			graphics.DestroyAllocator();
+			std::fprintf(stderr, "%s: FAILED: texture did not spill when LocalMemoryCrowded() became true\n", Name);
+			return 1;
+		}
+		graphics.DeleteImage(crowded_tex);
+		graphics.DeleteImage(crowded_reg);
+		vmaDestroyBuffer(graphics.allocator, buf, alloc);
+		graphics.DestroyAllocator();
+	}
+
+	{
+		KytyShimTests::TestVulkanDevice gpu;
+		if (const auto* reason = gpu.Initialize(false, false, false)) {
+			std::fprintf(stderr, "%s: %s\n", Name, reason);
+			return std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr ? 1 : 77;
+		}
+		auto& graphics = gpu.graphics;
+		if (graphics.NonDeviceLocalMemoryTypes() == 0) {
+			std::fprintf(stderr, "%s: skipped, host memory unavailable\n", Name);
+			return 77;
+		}
+		uint32_t local_heap = UINT32_MAX;
+		if (!CreateLimitedAllocatorsForTest(graphics, LocalLimit, local_heap)) {
+			std::fprintf(stderr, "%s: skipped, no device-local heap >= 128 MiB\n", Name);
+			return 77;
+		}
+		VkBuffer      buf1 = VK_NULL_HANDLE;
+		VmaAllocation alloc1 = nullptr;
+		if (!AllocateLocalBuffer(graphics, 34 * MiB, buf1, alloc1)) {
+			graphics.DestroyAllocator();
+			std::fprintf(stderr, "%s: FAILED: could not allocate 34 MiB buffer in fallback test\n", Name);
+			return 1;
+		}
+		VulkanImage mid_tex {};
+		const bool  mid_ok = graphics.CreateImage(tex_info, mid_tex, ImageAllocation::HeapTexture);
+		if (!mid_ok || mid_tex.spilled || !mid_tex.charge.local) {
+			if (mid_ok) graphics.DeleteImage(mid_tex);
+			vmaDestroyBuffer(graphics.allocator, buf1, alloc1);
+			graphics.DestroyAllocator();
+			std::fprintf(stderr, "%s: FAILED: fallback spilled prematurely at limit/2 without memory budget ext\n", Name);
+			return 1;
+		}
+		graphics.DeleteImage(mid_tex);
+		(void)graphics.TrimRecycledImages();
+
+		VkBuffer      buf2 = VK_NULL_HANDLE;
+		VmaAllocation alloc2 = nullptr;
+		if (!AllocateLocalBuffer(graphics, 16 * MiB, buf2, alloc2)) {
+			vmaDestroyBuffer(graphics.allocator, buf1, alloc1);
+			graphics.DestroyAllocator();
+			std::fprintf(stderr, "%s: FAILED: could not allocate 16 MiB buffer in fallback test\n", Name);
+			return 1;
+		}
+		VulkanImage high_tex {};
+		const bool  high_ok = graphics.CreateImage(tex_info, high_tex, ImageAllocation::HeapTexture);
+		if (!high_ok || !high_tex.spilled || high_tex.charge.local) {
+			if (high_ok) graphics.DeleteImage(high_tex);
+			vmaDestroyBuffer(graphics.allocator, buf2, alloc2);
+			vmaDestroyBuffer(graphics.allocator, buf1, alloc1);
+			graphics.DestroyAllocator();
+			std::fprintf(stderr, "%s: FAILED: fallback did not spill at limit - limit/4 without memory budget ext\n", Name);
+			return 1;
+		}
+		graphics.DeleteImage(high_tex);
+		vmaDestroyBuffer(graphics.allocator, buf2, alloc2);
+		vmaDestroyBuffer(graphics.allocator, buf1, alloc1);
+		graphics.DestroyAllocator();
+	}
+
+	std::printf("%s: ok\n", Name);
+	return 0;
+}

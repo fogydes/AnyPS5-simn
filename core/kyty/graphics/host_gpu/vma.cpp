@@ -484,24 +484,33 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	if (graphics.spill_allocator == nullptr) {
 		return 0;
 	}
+	if (graphics.LocalMemoryCrowded()) {
+		return graphics.NonDeviceLocalMemoryTypes();
+	}
+	constexpr uint64_t TightPhysicalHeap = 7ull << 30u;
+	constexpr uint64_t FixtureFloor      = 1ull << 30u;
+	const bool         report_budget     = graphics.CanReportMemoryUsage();
 	const VkPhysicalDeviceMemoryProperties* limited = nullptr;
 	vmaGetMemoryProperties(graphics.allocator, &limited);
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
 	vmaGetHeapBudgets(graphics.allocator, budgets);
 	const auto& physical = graphics.physical_device_memory_properties;
-	bool pressure = false;
 	for (uint32_t heap = 0; heap < limited->memoryHeapCount; ++heap) {
 		const auto limit = limited->memoryHeaps[heap].size;
-		if (limit < physical.memoryHeaps[heap].size &&
-		    budgets[heap].statistics.blockBytes >= limit / 2) {
-			pressure = true;
-			break;
+		const auto size  = physical.memoryHeaps[heap].size;
+		if (limit >= size) {
+			continue;
+		}
+		const bool tight_vram = size < TightPhysicalHeap && limit >= FixtureFloor;
+		if (report_budget && !tight_vram) {
+			continue;
+		}
+		const uint64_t threshold = tight_vram ? limit / 2 : limit - limit / 4;
+		if (budgets[heap].statistics.allocationBytes >= threshold) {
+			return graphics.NonDeviceLocalMemoryTypes();
 		}
 	}
-	if (!pressure && !graphics.LocalMemoryCrowded()) {
-		return 0;
-	}
-	return graphics.NonDeviceLocalMemoryTypes();
+	return 0;
 }
 
 #if defined(_WIN32)
