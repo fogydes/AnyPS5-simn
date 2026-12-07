@@ -4989,15 +4989,16 @@ void BufferCache::TickGuestMirror() {
 	    "{} blocks noted outside the mirror; "
 	    "{} reads of unbound blocks; "
 	    "{} binds waited for device memory ({:.1f} ms), {} blocks given back early for them, {} blocks left unbound; "
-	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget); {} bind requests, {:.3f} ms from the request to the bound block on "
-	    "average (longest {:.2f} ms)\n",
+	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget, {} MiB ceiling, {} chunks refused at it{}); {} bind "
+	    "requests, {:.3f} ms from the request to the bound block on average (longest {:.2f} ms)\n",
 	    seconds, frames, stats.bound_blocks, block >> 10u, static_cast<double>(stats.bound_blocks * block) / static_cast<double>(MiB),
 	    stats.chunks, std::max(GuestMirror::ChunkBytes, block) / MiB, mirror.Size() / GuestMirror::GiB, stats.blocks, stats.calls,
 	    per(stats.calls), per(stats.blocks), static_cast<double>(stats.call_ns) / 1e6, static_cast<double>(stats.done_ns) / 1e6,
 	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, stats.spilled_chunks, stats.settles,
 	    mirror.OutsideBlocks(),
 	    stats.unbound_reads, stats.starvations, static_cast<double>(stats.starved_ns) / 1e6, stats.early_unbinds, stats.spoiled_blocks,
-	    local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
+	    local.usage / MiB, local.target / MiB, local.budget / MiB, local.ceiling / MiB, stats.ceiling_refusals,
+	    m_mirror_pacer.Urgent() ? ", evicting blocks unused since the frame before" : "", stats.requests,
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
 	if (m_host_view->Enabled()) {
@@ -5175,7 +5176,7 @@ void BufferCache::EvictOldBlocks() {
 	    [this, &context] {
 		    const auto local = m_graphics.GetLocalMemoryUsage();
 		    context = {Frame(), local.usage, local.target};
-		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks()};
+		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks(), local.ceiling};
 	    },
 	    [this, &context](uint64_t over, uint32_t older_than) -> GuestMirror::Runs& {
 		    m_guest_mirror->PickVictims(over, older_than, m_victims, &context);

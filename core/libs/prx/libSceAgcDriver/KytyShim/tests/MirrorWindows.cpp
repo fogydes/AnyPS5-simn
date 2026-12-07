@@ -2961,6 +2961,129 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 	return failure;
 }
 
+uint64_t DeviceLocalUsage(const GraphicContext& graphics) {
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
+	vk::PhysicalDeviceMemoryProperties2         properties {.pNext = &budget};
+	graphics.physical_device.getMemoryProperties2(&properties);
+	uint64_t usage = 0;
+	for (uint32_t heap = 0; heap < properties.memoryProperties.memoryHeapCount; heap++) {
+		if (properties.memoryProperties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) usage += budget.heapUsage[heap];
+	}
+	return usage;
+}
+
+const char* CheckVramCeiling(GraphicContext& graphics) {
+	constexpr uint64_t MiB       = uint64_t {1} << 20u;
+	constexpr uint64_t Step      = 16 * MiB;
+	constexpr uint64_t Frames    = 24;
+	constexpr uint64_t Headroom  = 8 * Step;
+	constexpr uint64_t Bytes     = Frames * Step;
+	constexpr uint64_t Fixture   = 962 * GuestMirror::GiB;
+	constexpr uint64_t Marked    = 4;
+	constexpr auto     FrameTime = std::chrono::milliseconds(MirrorEviction::RushNs / 1'000'000 + 10);
+	struct Uncap {
+		GraphicContext& graphics;
+		~Uncap() { MirrorWindowsTestAccess::CapLocalMemory(graphics, UINT64_MAX); }
+	} uncap {graphics};
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	void* guest = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, Bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+		return "could not map the guest backing of the ceiling check";
+	}
+	struct Unmap {
+		uint64_t at;
+		uint64_t bytes;
+		~Unmap() { static_cast<void>(sceKernelMunmap(at, bytes)); }
+	} unmap {Fixture, Bytes};
+	struct Release {
+		RenderContext&    renderer;
+		BufferCache&      buffers;
+		CommandScheduler& scheduler;
+		bool              mapped = false;
+		~Release() {
+			if (!mapped) return;
+			MirrorWindowsTestAccess::DiscardGpuWrites(buffers, Fixture, Bytes);
+			renderer.UnmapMemory(Fixture, Bytes);
+			Finish(scheduler);
+		}
+	} release {renderer, buffers, scheduler};
+	if (!renderer.MapMemory(Fixture, Bytes)) return "could not register the windows of the ceiling check";
+	release.mapped = true;
+	auto* words = reinterpret_cast<uint32_t*>(Fixture);
+	for (uint64_t index = 0; index < Bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
+	const auto mark = [](uint64_t frame, uint64_t index) { return 0xc0de0000u | static_cast<uint32_t>(frame * Marked + index); };
+	const auto request = [&](uint64_t at, uint64_t size, bool written) {
+		return buffers.ObtainRange(at, size, written, false, ObtainFrom::Mirror).first->Handle() == mirror->Handle();
+	};
+	const auto frame_end = [&] {
+		std::this_thread::sleep_for(FrameTime);
+		buffers.RunGarbageCollector();
+	};
+	AddressReader gpu(graphics, scheduler, 64);
+
+	if (!request(Fixture, mirror->BlockSize(), false)) return "the first block of the ceiling check did not use the mirror";
+	Finish(scheduler);
+	frame_end();
+	mirror->WaitIdle();
+	const auto base = DeviceLocalUsage(graphics);
+	const auto cap  = base + Headroom;
+	MirrorWindowsTestAccess::CapLocalMemory(graphics, cap);
+	const auto before = mirror->Totals();
+	uint64_t   peak   = base;
+	uint64_t   over   = 0;
+	for (uint64_t frame = 0; frame < Frames; frame++) {
+		const auto at = Fixture + frame * Step;
+		if (!request(at, Step, true)) return "a written range of the ceiling check did not use the mirror";
+		std::array<uint32_t, Marked> marks {};
+		for (uint64_t index = 0; index < Marked; index++) marks[index] = mark(frame, index);
+		gpu.Store(scheduler, mirror->DeviceAddress() + mirror->Offset(at), marks.data(), sizeof(marks));
+		Finish(scheduler);
+		mirror->WaitIdle();
+		const auto usage = DeviceLocalUsage(graphics);
+		peak = std::max(peak, usage);
+		if (usage > cap) over++;
+		std::printf("%s: frame %llu: device-local usage %llu MiB over the base, cap %llu MiB over it, %llu MiB bound in the mirror\n",
+		            Name, static_cast<unsigned long long>(frame), static_cast<unsigned long long>((usage - std::min(usage, base)) / MiB),
+		            static_cast<unsigned long long>(Headroom / MiB), static_cast<unsigned long long>(mirror->BoundBytes() / MiB));
+		frame_end();
+	}
+	mirror->WaitIdle();
+	const auto after = mirror->Totals();
+	std::printf("%s: base %llu MiB, cap %llu MiB, peak %llu MiB, %llu frames over the cap; %llu starvations, %llu blocks left "
+	            "unbound, %llu blocks unbound\n",
+	            Name, static_cast<unsigned long long>(base / MiB), static_cast<unsigned long long>(cap / MiB),
+	            static_cast<unsigned long long>(peak / MiB), static_cast<unsigned long long>(over),
+	            static_cast<unsigned long long>(after.starvations - before.starvations),
+	            static_cast<unsigned long long>(after.spoiled_blocks - before.spoiled_blocks),
+	            static_cast<unsigned long long>(after.unbound_blocks - before.unbound_blocks));
+	if (over != 0) return "device-local usage passed the lowered budget while the mirror grew";
+	if (after.spoiled_blocks != before.spoiled_blocks) return "the mirror left requested blocks unbound to stay under the lowered budget";
+	if (mirror->IsBound(Fixture)) return "the mirror kept the oldest written range under the lowered budget";
+	std::vector<uint32_t> backing(Step / sizeof(uint32_t));
+	if (!Libs::LibKernel::Memory::TryReadBacking(Fixture, backing.data(), Step)) return "could not read the guest backing of the ceiling check";
+	for (uint64_t index = 0; index < Marked; index++) {
+		if (backing[index] != mark(0, index)) return "an evicted range lost the GPU writes made in the mirror";
+	}
+	for (uint64_t index = Marked; index < backing.size(); index++) {
+		if (backing[index] != Pattern(index)) return "an evicted range changed guest bytes the GPU did not write";
+	}
+	if (!request(Fixture, Step, false)) return "an evicted range did not use the mirror again";
+	gpu.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(Fixture), 64);
+	Finish(scheduler);
+	const auto again = gpu.Words(64);
+	for (uint64_t index = 0; index < again.size(); index++) {
+		if (again[index] != backing[index]) return "an evicted range does not read its guest bytes when requested again";
+	}
+	return nullptr;
+}
+
 uint64_t MapGuestFixture() {
 	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
 	void*              guest   = reinterpret_cast<void*>(Fixture);

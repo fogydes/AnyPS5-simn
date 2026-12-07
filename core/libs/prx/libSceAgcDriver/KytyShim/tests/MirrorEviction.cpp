@@ -109,6 +109,50 @@ void CheckCadence() {
 	Check(samples == 4, "a few fresh blocks wait for the second");
 }
 
+void CheckUrgent() {
+	constexpr uint64_t Target  = 6'000 * MiB;
+	constexpr uint64_t Ceiling = 6'800 * MiB;
+	MirrorEviction::Pacer pacer;
+	unsigned              samples = 0;
+	uint32_t              cutoff  = 0;
+	uint64_t              usage   = 5'000 * MiB;
+	uint64_t              ceiling = Ceiling;
+	const auto            sample  = [&] {
+        ++samples;
+        return MirrorEviction::Memory {usage, Target, 0, 0, ceiling};
+	};
+	const auto pick = [&](uint64_t, uint32_t older_than) {
+		cutoff = older_than;
+		return 1u;
+	};
+	const auto pass = [](unsigned) { return uint64_t {0}; };
+	for (int64_t frame = 0; frame < 4; ++frame) pacer.Fold(pacer.StampAt(frame * 33 * Ms + 1));
+	Check(MirrorEviction::Urgent(Ceiling - MirrorEviction::Margin + 1, Ceiling) && !MirrorEviction::Urgent(Ceiling - MirrorEviction::Margin, Ceiling),
+	      "urgency starts past the margin below the ceiling");
+	Check(!MirrorEviction::Urgent(UINT64_MAX / 2, 0), "no ceiling means no urgency");
+	(void)pacer.Run(200 * Ms, sample, pick, pass);
+	Check(!pacer.Pressured() && !pacer.Urgent() && cutoff == 0, "nothing is given back below the target");
+	pacer.NoteFresh(MirrorEviction::RushBytes);
+	(void)pacer.Run(300 * Ms, sample, pick, pass);
+	Check(samples == 2, "64 MiB of new blocks bring the next look at the device forward before any pressure");
+	usage = Target;
+	(void)pacer.Run(1'300 * Ms, sample, pick, pass);
+	Check(pacer.Pressured() && !pacer.Urgent() && cutoff == 0,
+	      "under pressure but below the ceiling, blocks used in the last three seconds stay");
+	usage = Ceiling - MirrorEviction::Margin / 2;
+	(void)pacer.Run(2'300 * Ms, sample, pick, pass);
+	Check(pacer.Urgent() && cutoff == pacer.Recent() && cutoff != 0, "near the ceiling, blocks unused since the frame before go");
+	const auto before = samples;
+	(void)pacer.Run(2'350 * Ms, sample, pick, pass);
+	Check(samples == before, "an urgent pass still waits for the rush delay");
+	(void)pacer.Run(2'400 * Ms, sample, pick, pass);
+	Check(samples == before + 1, "near the ceiling the next pass comes after the rush delay without new blocks");
+	ceiling = 0;
+	cutoff  = 0;
+	(void)pacer.Run(3'400 * Ms, sample, pick, pass);
+	Check(pacer.Pressured() && !pacer.Urgent(), "without a ceiling pressure is never urgent");
+}
+
 void CheckChoose() {
 	constexpr uint32_t slots = 8;
 	constexpr uint64_t block = 4 * MiB;
@@ -542,6 +586,7 @@ int main() {
 	CheckStamps();
 	CheckFrameFloor();
 	CheckCadence();
+	CheckUrgent();
 	CheckChoose();
 	CheckLocate();
 	CheckPick();

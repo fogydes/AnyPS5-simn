@@ -29,6 +29,7 @@ struct MirrorEviction {
 		uint64_t target  = 0;
 		int64_t  taken   = 0;
 		uint64_t spilled = 0;
+		uint64_t ceiling = 0;
 	};
 
 	struct Candidate {
@@ -54,6 +55,10 @@ struct MirrorEviction {
 	[[nodiscard]] static constexpr uint64_t Over(uint64_t usage, uint64_t target) noexcept {
 		if (target == 0 || usage + Margin <= target) return 0;
 		return usage + Margin - target;
+	}
+
+	[[nodiscard]] static constexpr bool Urgent(uint64_t usage, uint64_t ceiling) noexcept {
+		return ceiling != 0 && usage + Margin > ceiling;
 	}
 
 	template <typename Bound, typename Device, typename Host>
@@ -276,9 +281,11 @@ struct MirrorEviction {
 
 		[[nodiscard]] bool Pressured() const noexcept { return m_pressured; }
 
+		[[nodiscard]] bool Urgent() const noexcept { return m_urgent; }
+
 		[[nodiscard]] bool Due(int64_t now_ns) const noexcept {
 			const auto since = now_ns - m_check;
-			return since >= CheckNs || (m_pressured && m_fresh >= RushBytes && since >= RushNs);
+			return since >= CheckNs || ((m_urgent || m_fresh >= RushBytes) && since >= RushNs);
 		}
 
 		template <typename Sample, typename Pick, typename Evict>
@@ -289,8 +296,9 @@ struct MirrorEviction {
 			const Memory memory = sample();
 			const auto   over   = Over(memory.usage, memory.target);
 			m_pressured         = over != 0;
+			m_urgent            = m_pressured && MirrorEviction::Urgent(memory.usage, memory.ceiling);
 			if (over == 0 && memory.spilled == 0) return 0;
-			const auto cutoff = Cutoff(StampAt(now_ns));
+			const auto cutoff = m_urgent ? Recent() : Cutoff(StampAt(now_ns));
 			if (cutoff == 0) return 0;
 			return evict(pick(over, cutoff));
 		}
@@ -302,6 +310,7 @@ struct MirrorEviction {
 		int64_t                          m_check     = INT64_MIN / 2;
 		uint64_t                         m_fresh     = 0;
 		bool                             m_pressured = false;
+		bool                             m_urgent    = false;
 	};
 };
 

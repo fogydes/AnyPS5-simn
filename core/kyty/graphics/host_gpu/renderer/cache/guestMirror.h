@@ -88,6 +88,7 @@ public:
 		uint64_t starved_ns         = 0;
 		uint64_t early_unbinds      = 0;
 		uint64_t spoiled_blocks     = 0;
+		uint64_t ceiling_refusals   = 0;
 	};
 
 	struct TeardownStats {
@@ -359,6 +360,7 @@ private:
 	std::vector<uint32_t>              m_free_chunks;
 	uint64_t                           m_live_slots = 0;
 	VkResult                           m_last_failure = VK_SUCCESS;
+	bool                               m_last_failure_at_ceiling = false;
 	std::unordered_map<uint64_t, Slot> m_block_slots;
 	MirrorEviction::Admission          m_admission;
 	MirrorEviction::Picker             m_picker;
@@ -375,6 +377,7 @@ private:
 	std::atomic<uint64_t>       m_starved_ns {0};
 	std::atomic<uint64_t>       m_early_unbinds {0};
 	std::atomic<uint64_t>       m_spoiled_blocks {0};
+	std::atomic<uint64_t>       m_ceiling_refusals {0};
 	inline static std::atomic<uint64_t> s_test_block_limit {0};
 
 	std::atomic<uint64_t> m_bound_blocks {0};

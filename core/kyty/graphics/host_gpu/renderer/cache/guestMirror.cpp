@@ -1048,7 +1048,8 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 	const auto slots = static_cast<uint32_t>(std::max<uint64_t>(ChunkBytes >> m_block_bits, 1));
 	if (const auto limit = s_test_block_limit.load(std::memory_order_relaxed); limit != 0) {
 		if (m_live_slots >= limit) {
-			m_last_failure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+			m_last_failure            = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+			m_last_failure_at_ceiling = false;
 			return {};
 		}
 		wanted = std::min(wanted, limit - m_live_slots);
@@ -1088,11 +1089,21 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 	for (uint32_t type = 0; type < VK_MAX_MEMORY_TYPES; type++) {
 		if ((m_memory_types >> type & 1u) != 0 && !m_graphics.IsLocalMemoryType(type)) host_types |= 1u << type;
 	}
-	const bool can_spill = host_types != 0 && m_graphics.spill_allocator != nullptr && m_graphics.CanReportMemoryUsage();
+	const bool reports   = m_graphics.CanReportMemoryUsage();
+	const bool can_spill = host_types != 0 && m_graphics.spill_allocator != nullptr && reports;
 	bool       local = true;
 	if (can_spill) {
 		const auto sample = m_graphics.GetLocalMemoryUsage();
 		local = m_admission.Local({sample.usage, sample.target, sample.taken}, requirements.size, static_cast<int64_t>(Now()));
+	} else if (reports) {
+		const auto sample = m_graphics.GetLocalMemoryUsage();
+		if (sample.ceiling != 0 &&
+		    !m_admission.Local({sample.usage, sample.ceiling, sample.taken}, requirements.size, static_cast<int64_t>(Now()))) {
+			m_last_failure            = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+			m_last_failure_at_ceiling = true;
+			m_ceiling_refusals.fetch_add(1, std::memory_order_relaxed);
+			return {};
+		}
 	}
 	if (!can_spill || !local) {
 		if (const auto grant = take(false); grant.count != 0) return grant;
@@ -1130,7 +1141,8 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		}
 	}
 	if (result != VK_SUCCESS) {
-		m_last_failure = result;
+		m_last_failure            = result;
+		m_last_failure_at_ceiling = false;
 		return {};
 	}
 	EXIT_IF(info.offset != 0);
@@ -1168,7 +1180,10 @@ GuestMirror::Grant GuestMirror::Recover(uint64_t wanted, const Command& command)
 	std::fprintf(stderr,
 	             "[kyty-mirror] could not allocate %" PRIu64 " MiB for the mirror (%s) for bind %" PRIu64
 	             " with %.1f MiB bound in %" PRIu64 " chunks: waiting up to %.1f s for blocks given back (starvation %" PRIu64 ")\n",
-	             bytes >> 20u, vk::to_string(static_cast<vk::Result>(m_last_failure)).c_str(), command.value, live_mib(),
+	             bytes >> 20u,
+	             m_last_failure_at_ceiling ? "device-local memory at its ceiling"
+	                                       : vk::to_string(static_cast<vk::Result>(m_last_failure)).c_str(),
+	             command.value, live_mib(),
 	             m_chunk_count.load(std::memory_order_relaxed), static_cast<double>(StarveGraceNs) / 1e9, starvation);
 	uint64_t early    = 0;
 	uint64_t reported = since;
@@ -1674,7 +1689,8 @@ GuestMirror::Stats GuestMirror::Totals() const {
 	        .starvations        = m_starvations.load(std::memory_order_relaxed),
 	        .starved_ns         = m_starved_ns.load(std::memory_order_relaxed),
 	        .early_unbinds      = m_early_unbinds.load(std::memory_order_relaxed),
-	        .spoiled_blocks     = m_spoiled_blocks.load(std::memory_order_relaxed)};
+	        .spoiled_blocks     = m_spoiled_blocks.load(std::memory_order_relaxed),
+	        .ceiling_refusals   = m_ceiling_refusals.load(std::memory_order_relaxed)};
 }
 
 GuestMirror::Stats GuestMirror::TakeStats() {
@@ -1694,6 +1710,7 @@ GuestMirror::Stats GuestMirror::TakeStats() {
 	delta.starved_ns         = totals.starved_ns - m_taken.starved_ns;
 	delta.early_unbinds      = totals.early_unbinds - m_taken.early_unbinds;
 	delta.spoiled_blocks     = totals.spoiled_blocks - m_taken.spoiled_blocks;
+	delta.ceiling_refusals   = totals.ceiling_refusals - m_taken.ceiling_refusals;
 	m_taken                  = totals;
 	delta.longest_ns         = m_longest_ns.exchange(0, std::memory_order_relaxed);
 	delta.request_longest_ns = m_request_longest_ns.exchange(0, std::memory_order_relaxed);
