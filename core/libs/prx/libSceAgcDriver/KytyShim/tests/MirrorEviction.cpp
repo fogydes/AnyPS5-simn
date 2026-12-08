@@ -151,6 +151,29 @@ void CheckUrgent() {
 	cutoff  = 0;
 	(void)pacer.Run(3'400 * Ms, sample, pick, pass);
 	Check(pacer.Pressured() && !pacer.Urgent(), "without a ceiling pressure is never urgent");
+	usage = Target - 1'000 * MiB;
+	cutoff = 0;
+	(void)pacer.Run(3'450 * Ms, sample, pick, pass, true, 16 * MiB);
+	Check(pacer.Pressured() && pacer.Urgent() && cutoff == pacer.Recent() && cutoff != 0,
+	      "forced starved eviction runs urgently using the recent cutoff");
+	const auto frame_recent = pacer.Recent();
+	pacer.FoldTime(pacer.StampAt(4'450 * Ms));
+	pacer.FoldTime(pacer.StampAt(5'450 * Ms));
+	Check(pacer.Recent() == frame_recent,
+	      "time folds without a frame boundary keep recent pinned until three seconds pass");
+	pacer.FoldTime(pacer.StampAt(7'500 * Ms));
+	Check(pacer.Recent() == pacer.Cutoff(pacer.StampAt(7'500 * Ms)) && pacer.Recent() > frame_recent,
+	      "after three seconds of time folds, older blocks become eligible without a frame flip");
+
+	MirrorEviction::Pacer stalled;
+	const auto            s0 = stalled.StampAt(100 * Ms);
+	stalled.FoldTime(stalled.StampAt(1'100 * Ms));
+	Check(stalled.Recent() == 0, "time folds with zero frame flips do not expose fresh blocks before three seconds");
+	stalled.FoldTime(stalled.StampAt(2'100 * Ms));
+	Check(stalled.Recent() == 0, "two time folds with zero frame flips still keep blocks protected");
+	stalled.FoldTime(stalled.StampAt(4'200 * Ms));
+	Check(stalled.Recent() > s0 && stalled.Recent() == stalled.Cutoff(stalled.StampAt(4'200 * Ms)),
+	      "three seconds of time folds with zero frame flips age out initial blocks cleanly");
 }
 
 void CheckChoose() {
@@ -538,6 +561,29 @@ void CheckPick() {
 	const auto& capped = many.Pick(0, 20);
 	Check(!capped.empty() && capped.size() * FakeMirror::Block <= MirrorEviction::MaxBytes && capped.size() % FakeMirror::Slots == 0,
 	      "one pass gives back at most its cap of host chunks, whole");
+
+	FakeMirror starved;
+	starved.chunks = {{0, true}, {0, false}};
+	for (uint64_t block = 0; block < 4; block++) starved.Place(block, 0);
+	for (uint64_t block = 4; block < 8; block++) starved.Place(block, 1);
+	starved.device[0] |= uint64_t {1} << 0;
+	starved.used.Mark(0, 3);
+	starved.used.Fold(10);
+	starved.used.Mark(1);
+	starved.used.Fold(20);
+	const auto& unsettled = starved.picker.Pick(
+	    starved.bound.size(), [&](uint64_t word) { return starved.bound[word]; },
+	    [&](uint64_t word) { return starved.device[word]; }, [&](uint64_t word) { return starved.host[word]; },
+	    starved.used, 30, 2 * FakeMirror::Block, FakeMirror::Slots, FakeMirror::Block, [] { return false; },
+	    [&](uint64_t) -> uint32_t {
+		    Check(false, "unsettled starved pick must not touch chunk_of");
+		    return 0;
+	    },
+	    [&](std::vector<MirrorEviction::ChunkState>&) {
+		    Check(false, "unsettled starved pick must not touch chunks");
+	    });
+	Check(unsettled.size() == 2 && unsettled[0] == 2 && unsettled[1] == 3,
+	      "unsettled starved pick skips host and device-addressed blocks first and picks oldest local blocks");
 }
 
 void CheckReclaimCadence() {
